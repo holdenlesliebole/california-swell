@@ -259,12 +259,17 @@ def read_site_live(name: str, t0: dt.datetime, t1: dt.datetime):
         d.close()
 
 
-def read_site(name: str, t0: dt.datetime, t1: dt.datetime, stride: int):
+def read_site(name: str, t0: dt.datetime, t1: dt.datetime, stride: int, bulk: bool = False):
     """Read one site over [t0, t1], spanning the hindcast/nowcast handoff.
 
     Mirrors the routing in read_MOPline2.m rather than reinventing it: the
     hindcast covers everything before 2025-04-01 and the alongshore nowcast
     everything after, with no gap between them.
+
+    With `bulk`, also returns the file's own waveHs, waveTp and waveDp, as a
+    trailing (hs, tp, dp) tuple with NaN where the file has no value. Those are
+    the quantities the live grids carry, so the hindcast can be colored by the
+    same three things the live field is.
     """
     pieces = []
     plan = []
@@ -290,12 +295,17 @@ def read_site(name: str, t0: dt.datetime, t1: dt.datetime, stride: int):
                 # Bounds are (nfreq, 2) here; bandwidths are not constant.
                 df = np.abs(fb[:, 1] - fb[:, 0])
                 depth = float(np.ravel(d["metaWaterDepth"][:])[0])
-            pieces.append((
+            piece = (
                 tv[sl],
                 np.ma.filled(d["waveEnergyDensity"][sl, :], 0.0).astype(np.float32),
                 np.ma.filled(d["waveA1Value"][sl, :], 0.0).astype(np.float32),
                 np.ma.filled(d["waveB1Value"][sl, :], 0.0).astype(np.float32),
-            ))
+            )
+            if bulk:
+                piece += tuple(
+                    np.ma.filled(np.ma.masked_invalid(d[v][sl]).astype(np.float32), np.nan)
+                    for v in ("waveHs", "waveTp", "waveDp"))
+            pieces.append(piece)
         finally:
             d.close()
 
@@ -305,6 +315,9 @@ def read_site(name: str, t0: dt.datetime, t1: dt.datetime, stride: int):
     E = np.concatenate([p[1] for p in pieces])
     a1 = np.concatenate([p[2] for p in pieces])
     b1 = np.concatenate([p[3] for p in pieces])
+    if bulk:
+        return t, E, a1, b1, freq, df, depth, tuple(
+            np.concatenate([p[k] for p in pieces]) for k in (4, 5, 6))
     return t, E, a1, b1, freq, df, depth
 
 
@@ -320,11 +333,28 @@ def site_bands(name, t0, t1, stride, live=False):
     return t, hs_sw, dir_sw, hs_se, dir_se
 
 
+def site_full(name, t0, t1, stride):
+    """Bands plus the file's bulk Hs, Tp, Dp and the site depth, or None.
+
+    Returns (t, hs_sw, dir_sw, hs_se, dir_se, hs, tp, dp, depth).
+    """
+    got = read_site(name, t0, t1, stride, bulk=True)
+    if got is None:
+        return None
+    t, E, a1, b1, f, df, depth, (hs, tp, dp) = got
+    cg = group_speed(f, depth)
+    hs_sw, dir_sw = band_flux(E, a1, b1, f, df, cg, SWELL_BAND)
+    hs_se, dir_se = band_flux(E, a1, b1, f, df, cg, SEA_BAND)
+    return t, hs_sw, dir_sw, hs_se, dir_se, hs, tp, dp, depth
+
+
 def _worker(job):
     """Module-level so it can be pickled to a worker process (see gather)."""
     i, name, t0, t1, stride, live = job
     for attempt in range(3):
         try:
+            if live == "full":
+                return i, site_full(name, t0, t1, stride)
             return i, site_bands(name, t0, t1, stride, live)
         except Exception as exc:
             if attempt == 2:
@@ -548,7 +578,7 @@ def build_event(slug, stride, out, days=7):
     }, raw)
 
 
-def build_live(stride, out, back_h=6, fwd_h=96):
+def build_live(stride, out, back_h=48, fwd_h=96):
     """Bake the current sea/swell split along the coast.
 
     The live page's grid can show a 2-D field but not a band split -- the
@@ -556,8 +586,10 @@ def build_live(stride, out, back_h=6, fwd_h=96):
     and no directional moments. The alongshore stations do carry spectra, so the
     split has to come from them, drawn as a coastal fringe over the field.
 
-    The window is aligned to the gridded page: a few hours behind the present
-    and about four days ahead. The alongshore forecast reaches ~6 days out, so
+    The window is aligned to the gridded page: 48 hours behind the present,
+    matching the archived past the page can put in front of the field, and
+    about four days ahead. The alongshore forecast file starts about three days
+    back, so the past needs no archive here: it is still upstream. The alongshore forecast reaches ~6 days out, so
     the window fits inside the one file each site already provides; a fringe
     that stopped at the old +16 h would sit frozen on its last frame for most
     of the page's playback.
@@ -578,6 +610,199 @@ def build_live(stride, out, back_h=6, fwd_h=96):
     }, raw)
 
 
+# ------------------------------------------------------- full hindcast views
+#
+# The live page's style for the hindcast: every site, colored by the same Hs,
+# Tp and Dp the live field is, with the sea/swell split alongside. One gather
+# per event over all 11,594 sites, then cut into a statewide file and one
+# full-resolution file per county, so a visitor zoomed into San Diego fetches
+# San Diego's 1,210 sites and nothing else.
+
+# MOP region prefix -> the live page's domain id, so a county file is named
+# after the grid it sits under and the page can use one picker for both.
+REGION_TO_ID = {
+    "DN": "dn", "HU": "hu", "M": "mn", "SN": "sn", "MA": "ma", "SF": "sf",
+    "SM": "sm", "SC": "sc", "MO": "mo", "SL": "sl", "B": "sb", "VE": "ve",
+    "L": "la", "OC": "oc", "D": "sd",
+}
+REGION_LABEL = {
+    "DN": "Del Norte", "HU": "Humboldt", "M": "Mendocino", "SN": "Sonoma",
+    "MA": "Marin", "SF": "San Francisco", "SM": "San Mateo", "SC": "Santa Cruz",
+    "MO": "Monterey", "SL": "San Luis Obispo", "B": "Santa Barbara",
+    "VE": "Ventura", "L": "Los Angeles", "OC": "Orange", "D": "San Diego",
+}
+FULL_VARS = ("hs", "tp", "dp", "hsw", "dsw", "hse", "dse")
+TP_MAX = 25.5       # s, the grids' own ceiling, so the two pages share a scale
+
+
+def region_of(name: str) -> str:
+    return re.match(r"[A-Z]+", name).group()
+
+
+def pack_full(rows, common):
+    """Quantize the seven per-site series to uint8 over a common time axis.
+
+    Layout after gunzip: uint8 valid[ns], then for each time, each of FULL_VARS
+    in order, uint8[ns]. tp == 0 marks a sample the file has no value for; a
+    real period is clamped off zero so that 0 stays free to mean that. The Hs
+    scale is measured from the payload, as in pack(), and shared by total Hs
+    and both bands so the three are directly comparable.
+    """
+    nt, ns = len(common), len(rows)
+    arr = np.zeros((nt, len(FULL_VARS), ns), np.uint8)
+    valid = np.zeros(ns, np.uint8)
+    depth = [None] * ns
+
+    peak = 0.0
+    for o in rows:
+        if o is None:
+            continue
+        for a in (o[5], o[1], o[3]):
+            finite = a[np.isfinite(a)]
+            if finite.size:
+                peak = max(peak, float(finite.max()))
+    hs_max = max(4.0, math.ceil(peak * 1.02 * 2) / 2)
+
+    q = lambda a, m: np.clip(np.round(np.nan_to_num(a) / m * 255), 0, 255).astype(np.uint8)
+    hs_all = []
+    for j, o in enumerate(rows):
+        if o is None:
+            continue
+        t, hsw, dsw, hse, dse, hs, tp, dp, dep = o
+        idx = np.clip(np.searchsorted(t, common), 0, len(t) - 1)
+        if not np.all(t[idx] == common):
+            continue
+        hs, tp, dp = hs[idx], tp[idx], dp[idx]
+        has = np.isfinite(hs) & np.isfinite(tp) & np.isfinite(dp)
+        cols = (q(hs, hs_max), np.maximum(q(tp, TP_MAX), 1), q(dp % 360, 360.0),
+                q(hsw[idx], hs_max), q(dsw[idx] % 360, 360.0),
+                q(hse[idx], hs_max), q(dse[idx] % 360, 360.0))
+        for k, c in enumerate(cols):
+            arr[:, k, j] = np.where(has, c, 0)
+        valid[j] = 1
+        depth[j] = round(float(dep), 1)
+        hs_all.append(hs[has])
+
+    for k, name, top in ((0, "hs", hs_max), (1, "tp", TP_MAX)):
+        col = arr[:, k, valid.astype(bool)]
+        sat = float((col == 255).mean()) if col.size else 0.0
+        if sat > 0.001:
+            raise RuntimeError(f"{name}: {sat:.3%} of samples hit the {top} ceiling")
+        if sat > 0:
+            log(f"  note: {name} touches its ceiling in {sat:.4%} of samples")
+
+    hs_cat = np.concatenate(hs_all) if hs_all else np.zeros(1)
+    p2, p98 = (float(x) for x in np.percentile(hs_cat, [2, 98]))
+    raw = valid.tobytes() + arr.tobytes()
+    return raw, {"nvalid": int(valid.sum()), "hsMax": hs_max, "tpMax": TP_MAX,
+                 "hsP2": round(p2, 3), "hsP98": round(p98, 3), "depth": depth}
+
+
+def emit_full(stem: pathlib.Path, head: dict, rows, common, site0, stride):
+    raw, extra = pack_full(rows, common)
+    meta = dict(head, vars=list(FULL_VARS), site0=site0, siteStride=stride,
+                nsites=len(rows), times=[int(t) for t in common], **extra)
+    emit(stem, meta, raw)
+
+
+def build_event_full(slug, out, days=7, regions=None, state_stride=4):
+    """One event, every site: a statewide file and one file per county.
+
+    `regions` limits the build to some MOP regions (prefixes), for a quick
+    local check; the statewide file is only written when every region is in.
+    Restartable: a county already on disk is not fetched again.
+    """
+    sites = load_sites(out)
+    names = sites["name"]
+    reg = [region_of(n) for n in names]
+    want = sorted(set(reg), key=reg.index) if regions is None else regions
+    root = out / "history" / "full" / "events" / slug
+
+    todo = [r for r in want if not (root / f"{REGION_TO_ID[r]}.json").exists()]
+    whole = regions is None
+    if whole and not (root / "ca.json").exists():
+        todo = sorted(set(reg), key=reg.index)   # statewide needs every site
+    if not todo:
+        log(f"event {slug}: already built, skipping")
+        return
+
+    pick = [i for i, r in enumerate(reg) if r in todo]
+    peak = dt.datetime.strptime(slug, "%Y-%m-%d").replace(tzinfo=dt.timezone.utc)
+    t0 = peak - dt.timedelta(days=days // 2)
+    t1 = peak + dt.timedelta(days=days - days // 2)
+    log(f"event {slug}: {len(pick)} sites in {len(todo)} region(s), {t0.date()} -> {t1.date()}")
+
+    got, common = gather([names[i] for i in pick], t0, t1, 1, slug, live="full")
+    row_of = dict(zip(pick, got))
+    head = {"kind": "event", "slug": slug,
+            "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+    for r in todo:
+        if r not in want:
+            continue
+        idx = [i for i in pick if reg[i] == r]
+        # Regions are contiguous in the alongshore order; the page relies on it.
+        assert idx == list(range(idx[0], idx[-1] + 1)), f"{r} is not contiguous"
+        emit_full(root / REGION_TO_ID[r], dict(head, id=REGION_TO_ID[r], label=REGION_LABEL[r]),
+                  [row_of[i] for i in idx], common, idx[0], 1)
+    if whole:
+        idx = list(range(0, len(names), state_stride))
+        emit_full(root / "ca", dict(head, id="ca", label="California"),
+                  [row_of[i] for i in idx], common, 0, state_stride)
+    write_full_index(out)
+
+
+def build_years_full(years, out, stride=8):
+    """Daily samples (00:00 UTC) per year, statewide only, every `stride` sites."""
+    sites = load_sites(out)
+    names = sites["name"][::stride]
+    root = out / "history" / "full" / "years"
+    for y in years:
+        stem = root / str(y) / "ca"
+        if stem.with_suffix(".json").exists():
+            log(f"{y}: already built, skipping")
+            continue
+        t0 = dt.datetime(y, 1, 1, tzinfo=dt.timezone.utc)
+        t1 = dt.datetime(y + 1, 1, 1, tzinfo=dt.timezone.utc) - dt.timedelta(hours=1)
+        if t0 > dt.datetime.now(dt.timezone.utc):
+            break
+        got, common = gather(names, t0, t1, 24, str(y), live="full")
+        emit_full(stem, {"kind": "year", "year": y, "id": "ca", "label": "California",
+                         "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+                  got, common, 0, stride)
+    write_full_index(out)
+
+
+def write_full_index(out):
+    """Index every full view on disk, so the page can list what exists.
+
+    Built from the files themselves rather than kept up by hand, which keeps a
+    partial or restarted build honest about what it actually holds.
+    """
+    root = out / "history" / "full"
+    ev_meta = {e["slug"]: e for e in json.loads((out / "history" / "events.json").read_text())} \
+        if (out / "history" / "events.json").exists() else {}
+
+    def files(d):
+        res = {}
+        for j in sorted(d.glob("*.json")):
+            m = json.loads(j.read_text())
+            res[m["id"]] = {"label": m["label"], "nsites": m["nsites"],
+                            "siteStride": m["siteStride"], "gz": m["bytes"]["gz"]}
+        return res
+
+    events = []
+    for d in sorted((root / "events").glob("*/")):
+        e = {"slug": d.name, "files": files(d)}
+        if d.name in ev_meta:
+            e.update(peak=ev_meta[d.name]["peak"], statewideHs90=ev_meta[d.name]["statewideHs90"])
+        events.append(e)
+    years = [{"year": int(d.name), "files": files(d)} for d in sorted((root / "years").glob("*/"))]
+    root.mkdir(parents=True, exist_ok=True)
+    (root / "index.json").write_text(json.dumps({"events": events, "years": years}, indent=1) + "\n")
+    log(f"  full index: {len(events)} events, {len(years)} years")
+
+
 # ------------------------------------------------------------------ cli
 
 
@@ -585,7 +810,11 @@ def main() -> int:
     global WORKERS
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["sites", "overview", "events", "event", "live"])
+    ap.add_argument("cmd", choices=["sites", "overview", "events", "event", "live",
+                                    "event-full", "years-full", "full-index"])
+    ap.add_argument("--regions", nargs="+",
+                    help="event-full only: MOP region prefixes to build (e.g. D OC); "
+                         "the statewide file is written only when this is omitted")
     ap.add_argument("--years", default="2000-2026")
     ap.add_argument("--stride", type=int, default=8)
     ap.add_argument("--slug")
@@ -610,6 +839,16 @@ def main() -> int:
         if not a.slug:
             ap.error("--slug is required")
         build_event(a.slug, a.stride, a.out)
+    elif a.cmd == "event-full":
+        slugs = [a.slug] if a.slug else [
+            e["slug"] for e in json.loads((a.out / "history" / "events.json").read_text())]
+        for slug in slugs:
+            build_event_full(slug, a.out, regions=a.regions)
+    elif a.cmd == "years-full":
+        lo, hi = (int(x) for x in a.years.split("-"))
+        build_years_full(list(range(lo, hi + 1)), a.out, a.stride)
+    elif a.cmd == "full-index":
+        write_full_index(a.out)
     return 0
 
 

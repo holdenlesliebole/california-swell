@@ -176,6 +176,90 @@ async function loadDomain(meta, onProgress) {
   };
 }
 
+/**
+ * Put the archived past in front of a domain's live window.
+ *
+ * CDIP keeps six hours of gridded nowcast; anything older exists only in the
+ * archive the scheduled build keeps (build_data.py, update_past). The archive
+ * has its own mask, because the live payload's mask drifts by a few dozen
+ * cells from run to run, so each past frame is re-indexed onto this payload's
+ * wet cells here. A cell with no value that hour gets tp = 0, which the field,
+ * the readout and the trace all treat as missing.
+ *
+ * Returns the number of hours added, 0 when the archive holds nothing older
+ * than the live window yet.
+ */
+async function loadPast(dom) {
+  const id = dom.meta.id;
+  const res = await fetch(`data/past/${id}.json`);
+  if (!res.ok) throw new Error(res.status === 404 ? 'no archive yet' : `HTTP ${res.status}`);
+  const pm = await res.json();
+  const { nx, ny } = dom;
+  const v = dom.meta.vars;
+  if (pm.nx !== nx || pm.ny !== ny) throw new Error('archive is on another grid');
+  if (pm.ranges.hs !== v.hs.max || pm.ranges.tp !== v.tp.max || pm.ranges.dp !== v.dp.max) {
+    throw new Error('archive uses another scale');
+  }
+  const buf = await fetchGz(`data/past/${id}.bin.gz`);
+  const ncell = nx * ny;
+  const pmask = new Uint8Array(buf, 0, ncell);
+  const np = pm.npast;
+  if (buf.byteLength !== ncell + pm.times.length * 3 * np) {
+    throw new Error(`archive is ${buf.byteLength} B, expected ${ncell + pm.times.length * 3 * np} B`);
+  }
+
+  // Live wet index -> archive index, or -1 where the archive has no cell.
+  const toPast = new Int32Array(dom.nwet).fill(-1);
+  for (let c = 0, k = 0; c < ncell; c++) {
+    if (!pmask[c]) continue;
+    const w = dom.cellToWet[c];
+    if (w >= 0) toPast[w] = k;
+    k++;
+  }
+
+  const t0 = dom.meta.times[0];
+  const frames = [], times = [];
+  pm.times.forEach((t, j) => {
+    if (t >= t0) return;
+    const o = ncell + j * 3 * np;
+    const src = [new Uint8Array(buf, o, np), new Uint8Array(buf, o + np, np),
+                 new Uint8Array(buf, o + 2 * np, np)];
+    const f = { hs: new Uint8Array(dom.nwet), tp: new Uint8Array(dom.nwet), dp: new Uint8Array(dom.nwet) };
+    for (let w = 0; w < dom.nwet; w++) {
+      const k = toPast[w];
+      if (k < 0 || !src[1][k]) continue;       // tp stays 0: no value
+      f.hs[w] = src[0][k]; f.tp[w] = src[1][k]; f.dp[w] = src[2][k];
+    }
+    frames.push(f); times.push(t);
+  });
+  if (!frames.length) return 0;
+
+  dom.frames = frames.concat(dom.frames);
+  dom.meta = { ...dom.meta, times: times.concat(dom.meta.times) };
+  dom.nt = dom.frames.length;
+  dom.nPast = frames.length;
+  dom.cache.clear();
+  markGaps(dom);
+  return frames.length;
+}
+
+/**
+ * Intervals with no data behind them.
+ *
+ * The archive is hourly, so a longer step inside it is a run that CDIP
+ * refused or that never happened. Interpolating across one would draw six
+ * hours of sea state the model never produced. The forecast's 6-hourly steps
+ * are the model's own cadence and are interpolated as before; only steps that
+ * start in the archive are checked.
+ */
+function markGaps(dom) {
+  const t = dom.meta.times;
+  dom.gap = new Uint8Array(dom.nt);
+  for (let i = 0; i < Math.min(dom.nPast || 0, dom.nt - 1); i++) {
+    if (t[i + 1] - t[i] > 3600 + 60) dom.gap[i] = 1;
+  }
+}
+
 // ---------------------------------------------------- dispersion & fields
 
 /** Wavenumber from period and depth: Guo (2002) explicit fit, ~0.75% error. */
@@ -277,6 +361,7 @@ function expandFrame(dom, t) {
     const row = (c / nx) | 0;
     const lat = lat0 + row * dlat;
 
+    if (!f.tp[w]) continue;                  // archived hour with no value here
     const tp = (f.tp[w] / 255) * tpMax;
     const cg = groupSpeed(tp, dom.depth[w]);
 
@@ -325,6 +410,57 @@ function sampleBilinear(A, VALID, nx, ny, col, row, out) {
   return true;
 }
 
+// ------------------------------------------------------------ hindcast
+
+// Playback rates for the hindcast, in simulated seconds per real second. An
+// event plays at the live page's rate; a year of daily samples would take
+// half an hour at that pace, so it runs at four days a second.
+const HIND_RATE = { event: SIM_SEC_PER_SEC, year: 4 * 86400 };
+
+/**
+ * Decode one full hindcast file: every listed site, Hs/Tp/Dp as the live grid
+ * carries them, plus the sea/swell split. Layout from build_hindcast.py
+ * pack_full(): uint8 valid[ns], then per time, per var in meta.vars, uint8[ns].
+ * tp == 0 marks a sample the station file has no value for.
+ */
+function decodeHind(meta, buf) {
+  const ns = meta.nsites, nt = meta.times.length, nv = meta.vars.length;
+  const need = ns + nt * nv * ns;
+  if (buf.byteLength !== need) {
+    throw new Error(`${meta.id}: payload ${buf.byteLength} B, expected ${need} B`);
+  }
+  const frames = [];
+  for (let k = 0; k < nt; k++) {
+    const f = {};
+    meta.vars.forEach((v, j) => { f[v] = new Uint8Array(buf, ns + (k * nv + j) * ns, ns); });
+    frames.push(f);
+  }
+  return {
+    meta, frames, ns, nt,
+    valid: new Uint8Array(buf, 0, ns),
+    phase: Float32Array.from({ length: ns }, () => Math.random()),
+    jit: Float32Array.from({ length: ns }, () => 0.7 + Math.random() * 0.6),
+  };
+}
+
+/** Column of a global site index in a decoded file, or -1. */
+function colOf(set, site) {
+  const k = site - set.meta.site0;
+  if (k < 0 || k % set.meta.siteStride) return -1;
+  const c = k / set.meta.siteStride;
+  return c < set.ns && set.valid[c] ? c : -1;
+}
+
+/** Fractional frame index of an epoch time in a file's axis, clamped. */
+function frameAt(set, t) {
+  const tt = set.meta.times, n = tt.length;
+  if (t <= tt[0]) return 0;
+  if (t >= tt[n - 1]) return n - 1;
+  let lo = 0, hi = n - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (tt[m] <= t) lo = m; else hi = m; }
+  return lo + (t - tt[lo]) / (tt[hi] - tt[lo]);
+}
+
 // ---------------------------------------------------------------- the app
 
 class SwellView {
@@ -353,6 +489,15 @@ class SwellView {
     this.pinned = null;       // clicked cell for the time series
     this.hover = null;
     this.loadingDetail = false;
+    // Set by pinning a point or by the past button; from then on every grid
+    // the view switches to brings its archived past along with it.
+    this.wantPast = false;
+    // 'live', or 'hind' while a hindcast event or year is shown. In hindcast
+    // mode the grids are only the background (bathymetry and coastline): the
+    // values come from the alongshore stations, which is all that exists for
+    // the past.
+    this.mode = 'live';
+    this.hind = null;
 
     this.dpr = Math.min(2, window.devicePixelRatio || 1);
     this._bindEvents();
@@ -473,6 +618,7 @@ class SwellView {
     this.active = this.domains.ca;
 
     this._buildCountyPicker();
+    this._buildSourcePicker();
     this.resize();
     this.setView(this.active.bbox);
     this._buildParticles();
@@ -574,6 +720,7 @@ class SwellView {
   }
 
   async _maybeSwitchDomain() {
+    if (this.mode === 'hind') this._maybeSwitchHind();
     if (this.loadingDetail) return;
 
     const [lonC, latC] = this.toLonLat(this.cssW / 2, this.cssH / 2);
@@ -616,11 +763,73 @@ class SwellView {
     const nowT = this._timeAt(this.tf);
     this.active = dom;
     this.tf = this._tfAtTime(nowT);
+    if (this.mode === 'hind') {
+      this._afterViewChange();
+      this._syncChrome();
+      return;
+    }
     // Order matters: the visible-cell set is rebuilt for the new grid here,
     // and seeding strands depends on it.
     this._afterViewChange();
     this._buildParticles();
     this._syncChrome();
+    if (this.wantPast) this._ensurePast();
+  }
+
+  /**
+   * Load the active grid's archived past, once. The view keeps its instant:
+   * frames are prepended, so the fractional index shifts by however many
+   * hours arrived.
+   */
+  async _ensurePast() {
+    const d = this.active;
+    if (d.pastState) return;
+    d.pastState = 'loading';
+    this._syncPastButton();
+    try {
+      const nowT = this._timeAt(this.tf);
+      const n = await loadPast(d);
+      d.pastState = n ? 'loaded' : 'empty';
+      if (this.active === d) {
+        this.tf = this._tfAtTime(nowT);
+        this._syncChrome();
+      }
+    } catch (err) {
+      d.pastState = 'failed';
+      d.pastError = err.message;
+    }
+    this._syncPastButton();
+  }
+
+  _syncPastButton() {
+    const b = this.root.querySelector('#past');
+    const note = this.root.querySelector('#past-note');
+    if (!b) return;
+    const d = this.active;
+    const st = d.pastState;
+    b.classList.toggle('on', st === 'loaded');
+    b.textContent = st === 'loading' ? 'loading…' : st === 'loaded' ? 'Loaded' : 'Load';
+    if (st === 'loaded') {
+      const h = Math.round((d.meta.times[d.nPast] - d.meta.times[0]) / 3600);
+      const missing = d.gap ? d.gap.reduce((a, g, i) => a + (g
+        ? Math.round((d.meta.times[i + 1] - d.meta.times[i]) / 3600) - 1 : 0), 0) : 0;
+      note.textContent = `${h} h before the live window` +
+        (missing ? `, ${missing} h of it missing (runs CDIP refused)` : '');
+    } else if (st === 'empty') {
+      note.textContent = 'the archive holds nothing older than the live window yet';
+    } else if (st === 'failed') {
+      note.textContent = `could not load: ${d.pastError}`;
+    } else {
+      note.textContent = 'archived hourly nowcast, up to 48 h back';
+    }
+  }
+
+  /** True when the current instant falls in an hour the archive does not hold. */
+  _inGap() {
+    const d = this.active;
+    if (!d.gap) return false;
+    const i0 = Math.max(0, Math.min(d.nt - 1, Math.floor(this.tf)));
+    return !!d.gap[i0] && this.tf - i0 > 1e-6;
   }
 
   // --- static layers ----------------------------------------------------
@@ -772,16 +981,21 @@ class SwellView {
       const d = Math.abs(t[i] - want);
       if (d < bd) { bd = d; best = i; }
     }
-    return best;
+    // The split is 3-hourly. Further than that from any of its frames, the
+    // nearest one describes some other time, so draw nothing.
+    return bd <= 3 * 3600 ? best : -1;
   }
 
   _drawBands() {
     const ctx = this.ctx.bands;
     ctx.clearRect(0, 0, this.cssW, this.cssH);
+    if (this.mode === 'hind') { if (this.showBands) this._drawHindBands(); return; }
     if (!this.showBands || !this.bands) return;
 
     const B = this.bands;
-    const F = B.frames[this._bandFrame()];
+    const bf = this._bandFrame();
+    if (bf < 0) return;
+    const F = B.frames[bf];
     const hm = B.meta.hsMax;
     // Long enough to read against the fur, short enough not to smother it.
     const LEN = 26;
@@ -863,6 +1077,11 @@ class SwellView {
       this._last = now;
       this._autoQuality(dt);
 
+      if (this.mode === 'hind') {
+        this._hindStep(dt);
+        requestAnimationFrame(step);
+        return;
+      }
       if (this.playing) {
         // Advance at a constant rate in *simulated* time, not in frames. The
         // gridded axis is not uniform: the nowcast is hourly, then the forecast
@@ -898,6 +1117,10 @@ class SwellView {
     ctx.fillStyle = `rgba(0,0,0,${1 - Math.pow(0.974, dt * 60)})`;
     ctx.fillRect(0, 0, this.cssW, this.cssH);
     ctx.globalCompositeOperation = 'source-over';
+
+    // An hour the archive does not hold: the fur fades out rather than being
+    // interpolated across hours the model output never reached us for.
+    if (this._inGap()) return;
 
     const i0 = Math.min(d.nt - 1, Math.floor(this.tf));
     const i1 = Math.min(d.nt - 1, i0 + 1);
@@ -1038,6 +1261,10 @@ class SwellView {
 
   _colorRange() {
     const d = this.active;
+    if (this.scalar === 'hs' && this.mode === 'hind') {
+      const m = this._hindSet().meta;
+      return [Math.max(0, m.hsP2), Math.max(0.4, m.hsP98)];
+    }
     if (this.scalar === 'hs') {
       const v = d.meta.vars.hs;
       return [Math.max(0, v.p2 ?? 0), Math.max(0.4, v.p98 ?? v.max)];
@@ -1069,6 +1296,9 @@ class SwellView {
     const i1 = Math.min(d.nt - 1, i0 + 1);
     const fT = Math.min(1, Math.max(0, this.tf - i0));
     const f0 = d.frames[i0], f1 = d.frames[i1];
+    if (this._inGap() || !f0.tp[w] || (fT > 1e-6 && !f1.tp[w])) {
+      return { hs: null, tp: null, dp: null, depth: d.depth[w] };
+    }
     const a = (f0.dp[w] / 255) * 360, b = (f1.dp[w] / 255) * 360;
     const arc = ((b - a + 540) % 360) - 180;
     return {
@@ -1080,6 +1310,7 @@ class SwellView {
   }
 
   _drawReadout() {
+    if (this.mode === 'hind') { this._drawHindReadout(); return; }
     const ctx = this.ctx.ui;
     ctx.clearRect(0, 0, this.cssW, this.cssH);
     const target = this.pinned || this.hover;
@@ -1119,12 +1350,15 @@ class SwellView {
     el.querySelector('.rd-pos').textContent =
       `${Math.abs(target.lat).toFixed(3)}°${ns}  ${Math.abs(target.lon).toFixed(3)}°${ew}`;
     el.querySelector('.rd-depth').textContent = `${v.depth.toFixed(0)} m depth`;
-    el.querySelector('.rd-hs').textContent = `${v.hs.toFixed(2)} m`;
-    el.querySelector('.rd-tp').textContent = `${v.tp.toFixed(1)} s`;
-    el.querySelector('.rd-dp').textContent = `${v.dp.toFixed(0)}°`;
-    el.querySelector('.rd-hint').textContent = this.pinned
-      ? 'pinned — click again to release'
-      : 'click to pin a time series';
+    const none = v.hs === null;
+    el.querySelector('.rd-hs').textContent = none ? '—' : `${v.hs.toFixed(2)} m`;
+    el.querySelector('.rd-tp').textContent = none ? '—' : `${v.tp.toFixed(1)} s`;
+    el.querySelector('.rd-dp').textContent = none ? '—' : `${v.dp.toFixed(0)}°`;
+    el.querySelector('.rd-hint').textContent = none
+      ? 'no model output archived for this hour'
+      : this.pinned
+        ? 'pinned — click again to release'
+        : 'click to pin a time series';
 
     this._sparkline(target.w);
   }
@@ -1143,8 +1377,12 @@ class SwellView {
     ctx.clearRect(0, 0, w0, h0);
 
     const vals = [];
-    for (let t = 0; t < d.nt; t++) vals.push((d.frames[t].hs[w] / 255) * d.meta.vars.hs.max);
-    const lo = Math.min(...vals), hi = Math.max(...vals);
+    for (let t = 0; t < d.nt; t++) {
+      vals.push(d.frames[t].tp[w] ? (d.frames[t].hs[w] / 255) * d.meta.vars.hs.max : NaN);
+    }
+    const real = vals.filter((v) => v === v);
+    if (!real.length) return;
+    const lo = Math.min(...real), hi = Math.max(...real);
     const span = Math.max(0.12, hi - lo);
     const times = d.meta.times;
     const t0 = times[0], tSpan = Math.max(1, times[d.nt - 1] - t0);
@@ -1160,15 +1398,33 @@ class SwellView {
       ctx.setLineDash([]);
     }
 
+    // Where the live window starts, when the archived past is in front of it.
+    if (d.nPast) {
+      const xs = X(times[d.nPast]);
+      ctx.strokeStyle = 'rgba(139,148,158,0.25)';
+      ctx.beginPath(); ctx.moveTo(xs, 4); ctx.lineTo(xs, h0 - 6); ctx.stroke();
+    }
+
+    // The line breaks at an hour with no value and across an archive gap,
+    // rather than drawing a straight run through hours nobody has.
     ctx.strokeStyle = '#58a6ff';
     ctx.lineWidth = 1.4;
     ctx.beginPath();
-    vals.forEach((v, i) => (i ? ctx.lineTo(X(times[i]), Y(v)) : ctx.moveTo(X(times[i]), Y(v))));
+    let pen = false;
+    vals.forEach((v, i) => {
+      if (v !== v) { pen = false; return; }
+      if (pen && !(d.gap && d.gap[i - 1])) ctx.lineTo(X(times[i]), Y(v));
+      else ctx.moveTo(X(times[i]), Y(v));
+      pen = true;
+    });
     ctx.stroke();
 
-    const cx = X(this._timeAt(this.tf)), cy = Y(this._valuesAt(w).hs);
-    ctx.fillStyle = '#e6edf3';
-    ctx.beginPath(); ctx.arc(cx, cy, 2.6, 0, Math.PI * 2); ctx.fill();
+    const now = this._valuesAt(w);
+    if (now.hs !== null) {
+      const cx = X(this._timeAt(this.tf)), cy = Y(now.hs);
+      ctx.fillStyle = '#e6edf3';
+      ctx.beginPath(); ctx.arc(cx, cy, 2.6, 0, Math.PI * 2); ctx.fill();
+    }
 
     ctx.fillStyle = '#8b949e';
     ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
@@ -1179,6 +1435,7 @@ class SwellView {
   // --- chrome -----------------------------------------------------------
 
   _syncTime() {
+    if (this.mode === 'hind') { this._syncHindTime(); return; }
     const d = this.active;
     // The clock reads the interpolated instant, snapped to the hour. The
     // forecast frames sit six hours apart, but the playback clock should not:
@@ -1206,11 +1463,18 @@ class SwellView {
       badge.className = 'badge st';
       badge.title = `The forecast window ends ${age} ago, so the scheduled rebuild `
                   + `has not run. Values shown are a snapshot, not current conditions.`;
+    } else if (this._inGap()) {
+      badge.textContent = 'no data';
+      badge.className = 'badge st';
+      badge.title = 'The scheduled build did not archive these hours, usually because '
+                  + 'CDIP refused that run. Nothing is drawn rather than interpolated.';
     } else {
       const ahead = tSec * 1000 > Date.now();
-      badge.textContent = ahead ? 'forecast' : 'nowcast';
+      const past = d.nPast && tSec < d.meta.times[d.nPast];
+      badge.textContent = ahead ? 'forecast' : past ? 'archived' : 'nowcast';
       badge.className = 'badge ' + (ahead ? 'fc' : 'nc');
-      badge.title = '';
+      badge.title = past ? 'An earlier nowcast, kept by this site\'s build. CDIP keeps '
+                         + 'only the last six hours of the gridded nowcast.' : '';
     }
 
     const sc = this.root.querySelector('#scrub');
@@ -1220,6 +1484,10 @@ class SwellView {
   }
 
   _syncChrome() {
+    if (this.mode === 'hind') { this._syncHindChrome(); return; }
+    this.root.querySelector('#past-grp').style.display = '';
+    this.root.querySelector('#bands-note').textContent =
+      'from the alongshore stations — the grids carry no spectra';
     const d = this.active;
     // The scrub runs in hours, not frame indices: on a non-uniform axis equal
     // slider travel should mean equal time, and each step is one clock hour.
@@ -1236,6 +1504,7 @@ class SwellView {
     this.root.querySelector('#domain').textContent = `${d.meta.label} · ${res}`;
     this._syncTime();
     this._legend();
+    this._syncPastButton();
   }
 
   /** Counties, ordered north to south, from the index alone. */
@@ -1272,6 +1541,393 @@ class SwellView {
     this.root.querySelector('#leg-name').textContent = SCALARS[this.scalar].label;
   }
 
+  // --- hindcast ---------------------------------------------------------
+
+  /** Events and years that have a full view on disk, from their own index. */
+  async _buildSourcePicker() {
+    const sel = this.root.querySelector('#source');
+    sel.innerHTML = '<option value="live">Live: nowcast and forecast</option>';
+    try {
+      const res = await fetch('data/history/full/index.json');
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      this.hindIndex = await res.json();
+    } catch (err) {
+      this.hindIndex = { events: [], years: [] };
+    }
+    const { events, years } = this.hindIndex;
+    if (events.length) {
+      const og = document.createElement('optgroup');
+      og.label = 'Hindcast events, hourly';
+      for (const e of events) {
+        const o = document.createElement('option');
+        o.value = `event:${e.slug}`;
+        o.textContent = e.statewideHs90 != null
+          ? `${e.slug} · statewide p90 swell ${e.statewideHs90} m` : e.slug;
+        og.appendChild(o);
+      }
+      sel.appendChild(og);
+    }
+    if (years.length) {
+      const og = document.createElement('optgroup');
+      og.label = 'Hindcast years, daily';
+      for (const y of [...years].reverse()) {
+        const o = document.createElement('option');
+        o.value = `year:${y.year}`;
+        o.textContent = String(y.year);
+        og.appendChild(o);
+      }
+      sel.appendChild(og);
+    }
+    sel.disabled = !(events.length || years.length);
+  }
+
+  async _sites() {
+    if (this.sites) return this.sites;
+    const sm = await (await fetch('data/sites.json')).json();
+    const sb = await fetchGz('data/sites.bin.gz');
+    this.sites = {
+      names: sm.names, n: sm.n, spacingKm: sm.medianSpacingKm,
+      lat: new Float32Array(sb, 0, sm.n), lon: new Float32Array(sb, 4 * sm.n, sm.n),
+    };
+    return this.sites;
+  }
+
+  async _loadHindFile(entry, id) {
+    const dir = entry.kind === 'event'
+      ? `data/history/full/events/${entry.slug}` : `data/history/full/years/${entry.year}`;
+    const meta = await (await fetch(`${dir}/${id}.json`)).json();
+    const buf = await fetchGz(`${dir}/${id}.bin.gz`);
+    return decodeHind(meta, buf);
+  }
+
+  async _setSource(value) {
+    this.pinned = null;
+    this.hover = null;
+    this._clearFur();
+    if (value === 'live') {
+      this.mode = 'live';
+      this.hind = null;
+      if (this.showBands && !this.bands) await this._loadBands();
+      this._lastBandFrame = -1;
+      this._afterViewChange();
+      this._buildParticles();
+      this._syncChrome();
+      return;
+    }
+    const [kind, key] = value.split(':');
+    const list = kind === 'event' ? this.hindIndex.events : this.hindIndex.years;
+    const item = list.find((x) => String(kind === 'event' ? x.slug : x.year) === key);
+    const entry = { kind, slug: item.slug, year: item.year, files: item.files };
+    // Statewide when it exists. A partial build may hold only some counties,
+    // and then the view opens on the first of them instead of failing.
+    const base = item.files.ca ? 'ca' : Object.keys(item.files)[0];
+    this._status(`loading ${key} — ${(item.files[base].gz / 1e6).toFixed(2)} MB`);
+    try {
+      await this._sites();
+      const set = await this._loadHindFile(entry, base);
+      this.hind = { entry, base, sets: { [base]: set }, county: null, loading: false,
+                    t: set.meta.times[0] };
+      this.mode = 'hind';
+    } catch (err) {
+      this._status(`could not load ${key}: ${err.message}`);
+      setTimeout(() => this._status(null), 4000);
+      this.root.querySelector('#source').value = 'live';
+      return;
+    }
+    this._status(null);
+    if (this.hind.base !== 'ca') {
+      const m = this.index.domains.find((d) => d.id === this.hind.base);
+      if (m) this.setView(m.bbox);
+    }
+    this._afterViewChange();
+    this._syncChrome();
+    this._maybeSwitchHind();
+  }
+
+  /** The file currently drawn: the county's when one is loaded and in view. */
+  _hindSet() {
+    const H = this.hind;
+    return (H.county && H.sets[H.county]) || H.sets[H.base];
+  }
+
+  /**
+   * Same thresholds as the grid switch: zoomed in past the statewide grid's
+   * resolution over a county, fetch that county's every-site file.
+   */
+  async _maybeSwitchHind() {
+    const H = this.hind;
+    if (!H || H.loading) return;
+    const [lonC, latC] = this.toLonLat(this.cssW / 2, this.cssH / 2);
+    const county = this._countyAt(lonC, latC);
+    const coarsePx = this.pxPerCell(this.domains.ca);
+    if (county && coarsePx > 2.6 && H.entry.files[county.id]) {
+      if (H.county === county.id) return;
+      if (!H.sets[county.id]) {
+        H.loading = true;
+        const f = H.entry.files[county.id];
+        this._status(`loading ${f.label} — every site, ${(f.gz / 1e6).toFixed(2)} MB`);
+        try {
+          H.sets[county.id] = await this._loadHindFile(H.entry, county.id);
+        } catch (err) {
+          this._status(`${f.label} failed: ${err.message}`);
+          setTimeout(() => this._status(null), 4000);
+          H.loading = false;
+          return;
+        }
+        this._status(null);
+        H.loading = false;
+        if (this.hind !== H) return;
+      }
+      H.county = county.id;
+      this._syncChrome();
+      this._drawBands();
+    } else if (H.county && H.base === 'ca' && (!county || coarsePx < 1.7)) {
+      H.county = null;
+      this._syncChrome();
+      this._drawBands();
+    }
+  }
+
+  /** Values at a column, interpolated in time; null where the file has none. */
+  _hindValues(S, c, fi) {
+    const i0 = Math.min(S.nt - 1, Math.floor(fi)), i1 = Math.min(S.nt - 1, i0 + 1);
+    const f = fi - i0, A = S.frames[i0], B = S.frames[i1];
+    if (!A.tp[c] || (f > 1e-6 && !B.tp[c])) return null;
+    const hm = S.meta.hsMax, tm = S.meta.tpMax;
+    const a = A.dp[c] / 255 * 360, b = B.dp[c] / 255 * 360;
+    const arc = ((b - a + 540) % 360) - 180;
+    return {
+      hs: (A.hs[c] + (B.hs[c] - A.hs[c]) * f) / 255 * hm,
+      tp: (A.tp[c] + (B.tp[c] - A.tp[c]) * f) / 255 * tm,
+      dp: (a + arc * f + 360) % 360,
+    };
+  }
+
+  /**
+   * Draw the hindcast as strands at every site.
+   *
+   * There is no field between the sites for the past, so nothing is traced
+   * through one: each site emits its own ray along its peak direction, the
+   * strand running inshore down it, colored exactly as the live fur is. Ray
+   * length goes as sqrt(Hs), so a bigger sea reaches further offshore.
+   */
+  _hindStep(dt) {
+    const H = this.hind, S = this._hindSet(), ctx = this.ctx.fur;
+    const times = S.meta.times, rate = HIND_RATE[H.entry.kind];
+    if (this.playing) {
+      H.t += dt * rate;
+      if (H.t >= times[times.length - 1]) H.t = times[0];
+      this._syncTime();
+    }
+    const fi = frameAt(S, H.t);
+    const fr = Math.floor(fi);
+    if (this.showBands && fr !== this._lastBandFrame) { this._lastBandFrame = fr; this._drawBands(); }
+
+    ctx.globalCompositeOperation = 'destination-out';
+    // Slower fade than the history page's ribbon, close to the live fur's,
+    // so each moving dash leaves a trail and the coast reads as fur.
+    ctx.fillStyle = `rgba(0,0,0,${1 - Math.pow(0.95, dt * 60)})`;
+    ctx.fillRect(0, 0, this.cssW, this.cssH);
+    ctx.globalCompositeOperation = 'source-over';
+
+    const sites = this.sites, st = S.meta.siteStride, s0 = S.meta.site0;
+    // Thin by on-screen spacing so a county at full resolution does not pile
+    // into a solid band when zoomed out, and so every site draws when zoomed in.
+    const spacingPx = sites.spacingKm * 1000 * st * this.view.s * DEG / 111320;
+    const step = Math.max(1, Math.round(2 / Math.max(spacingPx * this.density, 0.01)));
+    const LEN = Math.max(22, Math.min(90, 12 * Math.sqrt(Math.max(spacingPx, 0.5)) + 22));
+    const [cLo, cHi] = this._colorRange();
+    const cSpan = 1 / (cHi - cLo);
+    const pal = PALETTES[this.scalar];
+    const buckets = this._hindBuckets || (this._hindBuckets = Array.from({ length: NBUCKET }, () => []));
+    for (const b of buckets) b.length = 0;
+
+    for (let c = 0; c < S.ns; c += step) {
+      if (!S.valid[c]) continue;
+      const site = s0 + c * st;
+      const [x0, y0] = this.toScreen(sites.lon[site], sites.lat[site]);
+      if (x0 < -80 || y0 < -80 || x0 > this.cssW + 80 || y0 > this.cssH + 80) continue;
+      const v = this._hindValues(S, c, fi);
+      if (!v || v.hs < 0.05) continue;
+
+      S.phase[c] += dt * 0.7 * S.jit[c];
+      if (S.phase[c] > 1) S.phase[c] -= 1;
+      const th = v.dp * DEG;
+      // Dp is where the waves come FROM, so the ray runs seaward along it;
+      // screen y points south.
+      const L = LEN * Math.sqrt(v.hs) * S.jit[c];
+      const ux = Math.sin(th) * L, uy = -Math.cos(th) * L;
+      const t1 = 1 - S.phase[c], t2 = Math.max(0, t1 - 0.12);
+
+      const val = this.scalar === 'hs' ? v.hs : this.scalar === 'tp' ? v.tp : v.dp;
+      let t = (val - cLo) * cSpan;
+      t = t < 0 ? 0 : t > 1 ? 1 : t;
+      buckets[t === 1 ? NBUCKET - 1 : (t * NBUCKET) | 0].push(
+        x0 + ux * t1, y0 + uy * t1, x0 + ux * t2, y0 + uy * t2);
+    }
+
+    ctx.lineWidth = 1.2;
+    ctx.lineCap = 'round';
+    for (let b = 0; b < NBUCKET; b++) {
+      const q = buckets[b];
+      if (!q.length) continue;
+      const [r, g, bl] = pal[b];
+      ctx.strokeStyle = `rgba(${r},${g},${bl},0.85)`;
+      ctx.beginPath();
+      for (let k = 0; k < q.length; k += 4) { ctx.moveTo(q[k], q[k + 1]); ctx.lineTo(q[k + 2], q[k + 3]); }
+      ctx.stroke();
+    }
+    this._drawReadout();
+  }
+
+  _drawHindBands() {
+    const ctx = this.ctx.bands, S = this._hindSet(), sites = this.sites;
+    const F = S.frames[Math.round(frameAt(S, this.hind.t))];
+    const hm = S.meta.hsMax, st = S.meta.siteStride, s0 = S.meta.site0;
+    const spacingPx = sites.spacingKm * 1000 * st * this.view.s * DEG / 111320;
+    const step = Math.max(1, Math.round(11 / Math.max(spacingPx, 0.01)));
+    for (const [key, dkey, col] of [['hsw', 'dsw', 'rgba(96,178,232,0.95)'],
+                                    ['hse', 'dse', 'rgba(236,168,92,0.95)']]) {
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      for (let c = 0; c < S.ns; c += step) {
+        if (!S.valid[c] || !F.tp[c]) continue;
+        const site = s0 + c * st;
+        const [x, y] = this.toScreen(sites.lon[site], sites.lat[site]);
+        if (x < -30 || y < -30 || x > this.cssW + 30 || y > this.cssH + 30) continue;
+        const hs = F[key][c] / 255 * hm;
+        if (hs < 0.05) continue;
+        const th = F[dkey][c] / 255 * 360 * DEG;
+        const L = 26 * Math.sqrt(hs);
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + Math.sin(th) * L, y - Math.cos(th) * L);
+      }
+      ctx.stroke();
+    }
+  }
+
+  /** Nearest drawn site to a screen point, within 24 px. */
+  _siteAt(px, py) {
+    if (!this.hind) return null;
+    const S = this._hindSet(), sites = this.sites;
+    let best = -1, bd = 24 * 24;
+    for (let c = 0; c < S.ns; c++) {
+      if (!S.valid[c]) continue;
+      const site = S.meta.site0 + c * S.meta.siteStride;
+      const [x, y] = this.toScreen(sites.lon[site], sites.lat[site]);
+      const d = (x - px) ** 2 + (y - py) ** 2;
+      if (d < bd) { bd = d; best = site; }
+    }
+    return best < 0 ? null : { site: best };
+  }
+
+  _drawHindReadout() {
+    const ctx = this.ctx.ui;
+    ctx.clearRect(0, 0, this.cssW, this.cssH);
+    const el = this.root.querySelector('#readout');
+    const target = this.pinned || this.hover;
+    // The pinned site may be in a file that is not the one on screen, e.g.
+    // pinned statewide and then zoomed in; read it from whichever holds it.
+    const H = this.hind;
+    const set = target && [this._hindSet(), ...Object.values(H.sets)]
+      .find((S) => colOf(S, target.site) >= 0);
+    if (!target || !set) { el.classList.remove('on'); return; }
+    el.classList.add('on');
+
+    const site = target.site, sites = this.sites;
+    const [sx, sy] = this.toScreen(sites.lon[site], sites.lat[site]);
+    ctx.strokeStyle = this.pinned ? 'rgba(88,166,255,0.95)' : 'rgba(230,237,243,0.6)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(sx, sy, this.pinned ? 6 : 4, 0, Math.PI * 2); ctx.stroke();
+
+    const c = colOf(set, site);
+    const v = this._hindValues(set, c, frameAt(set, H.t));
+    const lat = sites.lat[site], lon = sites.lon[site];
+    el.querySelector('.rd-pos').textContent =
+      `${lat.toFixed(3)}°N  ${Math.abs(lon).toFixed(3)}°W`;
+    const dep = set.meta.depth[c];
+    el.querySelector('.rd-depth').textContent =
+      `MOP site ${sites.names[site]}` + (dep != null ? ` · ${dep.toFixed(0)} m depth` : '');
+    el.querySelector('.rd-hs').textContent = v ? `${v.hs.toFixed(2)} m` : '—';
+    el.querySelector('.rd-tp').textContent = v ? `${v.tp.toFixed(1)} s` : '—';
+    el.querySelector('.rd-dp').textContent = v ? `${v.dp.toFixed(0)}°` : '—';
+    el.querySelector('.rd-hint').textContent = !v ? 'no value in the station file at this hour'
+      : this.pinned ? 'pinned — click again to release' : 'click to pin a time series';
+    this._hindSparkline(set, c);
+  }
+
+  _hindSparkline(S, c) {
+    const cv = this.root.querySelector('#spark');
+    const ctx = cv.getContext('2d');
+    cv.width = 232 * this.dpr; cv.height = 46 * this.dpr;
+    cv.style.width = '232px'; cv.style.height = '46px';
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    const w0 = 232, h0 = 46;
+    ctx.clearRect(0, 0, w0, h0);
+    const hm = S.meta.hsMax, times = S.meta.times;
+    const vals = S.frames.map((f) => (f.tp[c] ? f.hs[c] / 255 * hm : NaN));
+    const real = vals.filter((v) => v === v);
+    if (!real.length) return;
+    const lo = Math.min(...real), hi = Math.max(...real), span = Math.max(0.12, hi - lo);
+    const t0 = times[0], tSpan = Math.max(1, times[times.length - 1] - t0);
+    const X = (t) => 3 + ((t - t0) / tSpan) * (w0 - 6);
+    const Y = (v) => h0 - 10 - ((v - lo) / span) * (h0 - 20);
+    ctx.strokeStyle = '#58a6ff';
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    let pen = false;
+    vals.forEach((v, i) => {
+      if (v !== v) { pen = false; return; }
+      if (pen) ctx.lineTo(X(times[i]), Y(v)); else ctx.moveTo(X(times[i]), Y(v));
+      pen = true;
+    });
+    ctx.stroke();
+    const v = this._hindValues(S, c, frameAt(S, this.hind.t));
+    if (v) {
+      ctx.fillStyle = '#e6edf3';
+      ctx.beginPath(); ctx.arc(X(this.hind.t), Y(v.hs), 2.6, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.fillStyle = '#8b949e';
+    ctx.font = '9px ui-monospace, SFMono-Regular, Menlo, monospace';
+    ctx.fillText(`${hi.toFixed(2)}`, 3, 9);
+    ctx.fillText(`${lo.toFixed(2)}`, 3, h0 - 1);
+  }
+
+  _syncHindTime() {
+    const H = this.hind, S = this._hindSet();
+    const daily = H.entry.kind === 'year';
+    const t = daily ? H.t : Math.round(H.t / 3600) * 3600;
+    this.root.querySelector('#clock').textContent = new Intl.DateTimeFormat([], {
+      year: 'numeric', month: 'short', day: 'numeric',
+      ...(daily ? {} : { hour: '2-digit', minute: '2-digit' }),
+      timeZone: daily ? 'UTC' : 'America/Los_Angeles',
+    }).format(new Date(t * 1000)) + (daily ? '' : ' PT');
+    const badge = this.root.querySelector('#kind');
+    badge.textContent = daily ? 'hindcast · daily' : 'hindcast';
+    badge.className = 'badge hc';
+    badge.title = daily
+      ? 'One sample a day, at 00:00 UTC: a snapshot, not a daily mean or maximum.'
+      : 'MOP alongshore hindcast, hourly, at the coastal stations only.';
+    const sc = this.root.querySelector('#scrub');
+    if (document.activeElement !== sc) sc.value = String((H.t - S.meta.times[0]) / 3600);
+  }
+
+  _syncHindChrome() {
+    const S = this._hindSet(), m = S.meta;
+    const times = m.times;
+    this.root.querySelector('#scrub').max = String((times[times.length - 1] - times[0]) / 3600);
+    const every = m.siteStride === 1 ? 'every site' : `every ${m.siteStride}th site`;
+    const km = this.sites.spacingKm * m.siteStride;
+    this.root.querySelector('#domain').textContent =
+      `${m.label} · ${every}, ~${km < 1 ? Math.round(km * 1000) + ' m' : km.toFixed(1) + ' km'}`;
+    this.root.querySelector('#past-grp').style.display = 'none';
+    this.root.querySelector('#bands-note').textContent =
+      'the same stations, split at 0.0813 Hz and 0.09 Hz';
+    this._syncHindTime();
+    this._legend();
+  }
+
   // --- input ------------------------------------------------------------
 
   _bindEvents() {
@@ -1298,7 +1954,7 @@ class SwellView {
         this._afterViewChange();
         this._maybeSwitchDomain();
       } else {
-        this.hover = this._cellAt(px, py);
+        this.hover = this.mode === 'hind' ? this._siteAt(px, py) : this._cellAt(px, py);
       }
     });
 
@@ -1307,8 +1963,14 @@ class SwellView {
       stage.releasePointerCapture(e.pointerId);
       if (moved < 5) {
         const r = stage.getBoundingClientRect();
+        if (this.mode === 'hind') {
+          const hit = this._siteAt(e.clientX - r.left, e.clientY - r.top);
+          this.pinned = (this.pinned && hit && this.pinned.site === hit.site) ? null : hit;
+          return;
+        }
         const hit = this._cellAt(e.clientX - r.left, e.clientY - r.top);
         this.pinned = (this.pinned && hit && this.pinned.w === hit.w) ? null : hit;
+        if (this.pinned && !this.wantPast) { this.wantPast = true; this._ensurePast(); }
       }
     });
 
@@ -1334,6 +1996,11 @@ class SwellView {
     });
 
     this.root.querySelector('#scrub').addEventListener('input', (e) => {
+      if (this.mode === 'hind') {
+        this.hind.t = this._hindSet().meta.times[0] + parseFloat(e.target.value) * 3600;
+        this._syncTime();
+        return;
+      }
       const t0 = this.active.meta.times[0];
       this.tf = this._tfAtTime(t0 + parseFloat(e.target.value) * 3600);
       this._syncTime();
@@ -1351,7 +2018,7 @@ class SwellView {
 
     this.root.querySelector('#bands').addEventListener('click', async (e) => {
       const b = e.currentTarget;
-      if (!this.showBands) {
+      if (!this.showBands && this.mode !== 'hind') {
         b.textContent = 'loading…';
         if (!(await this._loadBands())) { b.textContent = 'Off'; return; }
       }
@@ -1360,6 +2027,15 @@ class SwellView {
       b.classList.toggle('on', this.showBands);
       this._lastBandFrame = -1;
       this._drawBands();
+    });
+
+    this.root.querySelector('#source').addEventListener('change', (e) => {
+      this._setSource(e.target.value);
+    });
+
+    this.root.querySelector('#past').addEventListener('click', () => {
+      this.wantPast = true;
+      this._ensurePast();
     });
 
     this.root.querySelector('#density').addEventListener('input', (e) => {
@@ -1371,6 +2047,7 @@ class SwellView {
       this._setActive(this.domains.ca);
       this.setView(this.domains.ca.bbox);
       this.pinned = null;
+      if (this.mode === 'hind') { this.hind.county = null; this._syncChrome(); }
     });
 
     this.root.querySelector('#county').addEventListener('change', async (e) => {

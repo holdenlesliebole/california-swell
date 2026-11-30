@@ -36,8 +36,9 @@
   .badge { font-size:9.5px; letter-spacing:.06em; text-transform:uppercase; padding:2px 6px; border-radius:5px; font-weight:700; }
   .badge.nc { background:#3fb95022; color:var(--good); }
   .badge.fc { background:#d2992222; color:var(--warn); }
+  .badge.hc { background:#a371f722; color:#a371f7; }
   .badge.st { background:#f8514922; color:#f85149; cursor:help; }
-  #bands-note { font-size:10.5px; color:var(--mut); font-style:italic; line-height:1.35; }
+  #past-note, #bands-note { font-size:10.5px; color:var(--mut); font-style:italic; line-height:1.35; }
   button#bands.on { background:#60b2e822; border-color:#60b2e8; color:#60b2e8; }
   #domain { font-size:11.5px; color:var(--mut); font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }
 
@@ -106,11 +107,21 @@
 
   <div class="side" id="side">
     <div class="grp">
+      <select id="source" title="Live, or a hindcast event or year"></select>
+    </div>
+
+    <div class="grp">
       <div class="clockbox"><span id="clock">—</span><span class="badge nc" id="kind">nowcast</span></div>
       <div id="domain">—</div>
       <input type="range" id="scrub" min="0" max="113" step="1" value="0" />
       <div class="row"><button id="play">Pause</button><button id="reset">Whole coast</button></div>
       <select id="county"></select>
+    </div>
+
+    <div class="grp" id="past-grp">
+      <h3>Past 48 hours</h3>
+      <div class="row"><button id="past">Load</button></div>
+      <div id="past-note" class="note">archived hourly nowcast, up to 48 h back</div>
     </div>
 
     <div class="grp">
@@ -169,6 +180,17 @@
     output. The badge reads <b>nowcast</b> or <b>forecast</b> either side of the present,
     and turns red with an age if the scheduled rebuild has stopped and the data is no
     longer current.
+  </p>
+  <p>
+    <b>The past.</b> CDIP keeps only the last six hours of the gridded nowcast. This
+    site's own build keeps the rest, up to 48 hours behind the live window, and the
+    page loads it when you pin a point or press <b>Load</b>. Hours from a build that
+    CDIP refused are missing from that archive, and are shown as missing rather than
+    interpolated across. The source menu at the top also opens past swell events and
+    years from the 2000 to present hindcast. Those exist only at the 11,594 alongshore
+    stations, about 107 m apart, so in that mode each station draws its own ray along
+    its peak direction, colored the same way, and the water between the coast and the
+    model edge stays empty. CDIP publishes no gridded field for the past.
   </p>
   <p>
     <b>Method.</b> Strand direction is the local peak direction Dp, so in the geometric-optics

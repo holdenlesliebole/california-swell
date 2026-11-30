@@ -282,6 +282,145 @@ def test_no_previous_payload_fails_hard(out):
     raise AssertionError("a refusal with no previous payload should have raised")
 
 
+# ---------------------------------------------------------- past archive
+#
+# The archive is the only copy of the gridded nowcast older than six hours, so
+# these pin what it keeps, in what order, and what it refuses to splice.
+
+HOUR = 3600
+BASE = 1_757_000_000 - 1_757_000_000 % HOUR
+
+
+def hs_at(t: int) -> float:
+    """A value that names its own hour, so a frame filed under the wrong time
+    shows up as the wrong number rather than as a plausible field."""
+    return ((t - BASE) // HOUR % 60) * 0.1
+
+
+def cycle_fetch(run_t0: int, dry_col=None, n: int = 10):
+    """A run whose nowcast is the six hours from run_t0, then two forecast steps.
+
+    Matches the upstream shape: hourly nowcast, 6-hourly forecast, nowcast and
+    forecast overlapping at nothing. `dry_col` masks one column, to change the
+    wet mask between runs without changing how many cells are wet.
+    """
+    def fetch(stem, decim):
+        lat = B.np.linspace(33.0, 33.09, 10)
+        lon = B.np.linspace(-120.0, -120.0 + 0.01 * (n - 1), n)
+        depth = B.np.ma.masked_array(B.np.full((10, n), 50.0))
+        frames = {}
+        steps = [(run_t0 + k * HOUR, True) for k in range(6)]
+        steps += [(run_t0 + (6 + 6 * k) * HOUR, False) for k in range(2)]
+        for t, now in steps:
+            m = B.np.zeros((10, n), bool)
+            if dry_col is not None:
+                m[:, dry_col] = True
+            f = {k: B.np.ma.masked_array(B.np.full((10, n), v), mask=m)
+                 for k, v in (("hs", hs_at(t)), ("tp", 12.0), ("dp", 270.0))}
+            f["nowcast"] = now
+            frames[t] = f
+        return lat, lon, depth, [t for t, _ in steps], frames
+    return fetch
+
+
+def read_past(out: pathlib.Path, d: str = "sd"):
+    """Decode the archive into {time: (3, ny, nx)} with -1 where it holds nothing."""
+    meta = json.loads((out / "past" / f"{d}.json").read_text())
+    raw = B.gzip.decompress((out / "past" / f"{d}.bin.gz").read_bytes())
+    ny, nx = meta["ny"], meta["nx"]
+    mask = B.np.frombuffer(raw, B.np.uint8, ny * nx).reshape(ny, nx).astype(bool)
+    n = int(mask.sum())
+    body = B.np.frombuffer(raw, B.np.uint8, offset=ny * nx).reshape(-1, 3, n)
+    grids = {}
+    for k, t in enumerate(meta["times"]):
+        g = B.np.full((3, ny, nx), -1, int)
+        g[:, mask] = body[k]
+        g[:, (g[1] == 0)] = -1          # tp == 0: no value that hour
+        grids[t] = g
+    hs = {t: int(g[0, 0, 5]) for t, g in grids.items()}
+    return meta, hs, grids
+
+
+def run_cycles(out, starts, dry_cols=None, sizes=None):
+    B.time.sleep = lambda _s: None
+    for i, t0 in enumerate(starts):
+        B.fetch = cycle_fetch(t0, (dry_cols or {}).get(i), (sizes or {}).get(i, 10))
+        rc = run(out, ["sd"])
+        assert rc == 0, f"cycle {i} rc={rc}"
+
+
+def test_past_keeps_every_nowcast_hour_in_place(out):
+    """Two runs six hours apart leave twelve hourly frames, each at its own time."""
+    run_cycles(out, [BASE, BASE + 6 * HOUR])
+    meta, hs, _ = read_past(out)
+    want = [BASE + k * HOUR for k in range(12)]
+    assert meta["times"] == want, f"times {[(t - BASE) // HOUR for t in meta['times']]}"
+    # Hand-derived: hour k carries Hs = 0.1 k m, quantized against HS_MAX = 8 m.
+    bad = [(t - BASE) // HOUR for t in want
+           if hs[t] != round(hs_at(t) / B.HS_MAX * 255)]
+    assert not bad, f"hours holding the wrong frame: {bad}"
+    return f"{len(want)}/12 hours, each holding its own frame"
+
+
+def test_past_is_trimmed_to_the_window(out):
+    """Older than PAST_H behind the live window goes; nothing inside it does."""
+    starts = [BASE + 6 * k * HOUR for k in range(12)]      # 72 h of runs
+    run_cycles(out, starts)
+    meta, _, _ = read_past(out)
+    live_t0 = starts[-1]
+    behind = [t for t in meta["times"] if t < live_t0]
+    assert behind[0] == live_t0 - int(B.PAST_H) * HOUR, \
+        f"oldest frame is {(live_t0 - behind[0]) // HOUR} h back, want {B.PAST_H:.0f}"
+    # Hours -PAST_H through -1, one frame each.
+    assert len(behind) == int(B.PAST_H), f"{len(behind)} frames behind, want {int(B.PAST_H)}"
+    return f"{len(behind)} frames behind the live window, oldest {B.PAST_H:.0f} h back"
+
+
+def test_a_missed_run_stays_a_gap(out):
+    """A refused cycle leaves its six hours missing, never filled in."""
+    run_cycles(out, [BASE, BASE + 12 * HOUR])               # the run at +6 h never happened
+    meta, _, _ = read_past(out)
+    hours = [(t - BASE) // HOUR for t in meta["times"]]
+    missing = sorted(set(range(18)) - set(hours))
+    assert missing == list(range(6, 12)), f"missing hours {missing}, want 6-11"
+    return f"hours {missing[0]}-{missing[-1]} missing, as the skipped run left them"
+
+
+def test_a_moving_mask_keeps_the_past(out):
+    """The wet mask drifts between runs; the archive grows to cover it.
+
+    Run 0 is dry in column 9, run 1 in column 0, so every cell has a value in
+    some hour and the two runs disagree about which. Each hour must keep its own
+    values where it had them and read as no value where it did not, rather
+    than the archive restarting or a dry cell borrowing a neighbor's hour.
+    """
+    run_cycles(out, [BASE, BASE + 6 * HOUR], dry_cols={0: 9, 1: 0})
+    meta, _, g = read_past(out)
+    hours = [(t - BASE) // HOUR for t in meta["times"]]
+    assert hours == list(range(12)), f"kept hours {hours}, want 0-11"
+    assert meta["npast"] == 100, f"archive covers {meta['npast']} cells, want all 100"
+    want = lambda t: round(hs_at(t) / B.HS_MAX * 255)
+    early, late = BASE + 2 * HOUR, BASE + 8 * HOUR
+    checks = {
+        "run 0, wet cell": g[early][0, 4, 0] == want(early),
+        "run 0, dry column is empty": (g[early][:, :, 9] == -1).all(),
+        "run 1, wet cell": g[late][0, 4, 9] == want(late),
+        "run 1, dry column is empty": (g[late][:, :, 0] == -1).all(),
+    }
+    bad = [k for k, ok in checks.items() if not ok]
+    assert not bad, f"failed: {bad}"
+    return f"12 hours kept across the mask change, {len(checks)}/{len(checks)} cell checks"
+
+
+def test_a_new_grid_shape_restarts_the_past(out):
+    """Frames stored on another grid cannot be placed on this one."""
+    run_cycles(out, [BASE, BASE + 6 * HOUR], sizes={1: 12})
+    meta, _, _ = read_past(out)
+    hours = [(t - BASE) // HOUR for t in meta["times"]]
+    assert hours == list(range(6, 12)), f"kept hours {hours} across a grid change"
+    return f"restarted at hour {hours[0]} on the {meta['ny']}x{meta['nx']} grid"
+
+
 TESTS = [
     test_denial_backoff_is_long_and_bounded,
     test_plain_error_keeps_the_fast_retry,
@@ -293,6 +432,11 @@ TESTS = [
     test_pacing_waits_between_domains_only,
     test_strict_still_fails_hard,
     test_no_previous_payload_fails_hard,
+    test_past_keeps_every_nowcast_hour_in_place,
+    test_past_is_trimmed_to_the_window,
+    test_a_missed_run_stays_a_gap,
+    test_a_moving_mask_keeps_the_past,
+    test_a_new_grid_shape_restarts_the_past,
 ]
 
 

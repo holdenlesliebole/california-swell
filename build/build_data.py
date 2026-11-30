@@ -30,6 +30,15 @@ Binary layout (after gunzip), all little-endian:
 Wet cells are stored in row-major order of the mask; the page rebuilds the
 scatter index once at load.
 
+Past archive, in ../data/past/ (see update_past):
+  <id>.json      grid shape, times, quantization ranges
+  <id>.bin.gz    uint8 mask[ny*nx], the archive's own mask, then for each
+                 time: uint8 hs[npast], tp[npast], dp[npast]
+                 over that mask; tp == 0 marks a cell with no value that hour
+CDIP keeps only six hours of gridded nowcast, so the last PAST_H hours exist
+nowhere upstream. Each run adds its own nowcast hours to the archive it finds on
+disk (restored from the Actions cache) and drops what has aged out.
+
 Exit codes: 0 if anything was rebuilt, 3 if CDIP refused every domain while the
 payloads already on disk are still inside STALE_BUDGET_H, 1 otherwise.
 """
@@ -51,9 +60,12 @@ import numpy as np
 THREDDS = "https://thredds.cdip.ucsd.edu/thredds/dodsC/cdip/model/MOP_grids"
 
 # Quantization ranges. Hs and Tp are clipped, so these need headroom over any
-# plausible California sea state -- 8 m Hs is well above the largest MOP
-# nearshore hindcast values, and 25.5 s covers the longest forerunners.
-HS_MAX = 8.0     # m,  -> 3.1 cm per level
+# plausible California sea state. Hs was 8 m until 2026-11-30, but the MOP
+# hindcast reaches 13.99 m at Humboldt sites on 2015-12-11, so a big northern
+# swell would have drawn as a flat 8 m. 16 m clears the 26-year hindcast peak
+# at the cost of coarser steps; build() logs any cells still clipped. 25.5 s
+# covers the longest forerunners.
+HS_MAX = 16.0    # m,  -> 6.3 cm per level
 TP_MAX = 25.5    # s,  -> 0.1 s per level
 DP_MAX = 360.0   # deg, -> 1.41 deg per level
 DEPTH_LOG_MIN, DEPTH_LOG_MAX = 0.0, 3.7  # log10 m, 1 m to ~5000 m
@@ -92,6 +104,14 @@ DOMAIN_PACE_S = 25.0
 # the present hour, from an older cycle. What deserves an alarm is a block that
 # persists. Three missed refreshes at the six-hourly cadence.
 STALE_BUDGET_H = 18.0
+
+# Hours of gridded nowcast kept behind the live window. CDIP's gridded nowcast
+# file holds six hourly steps (checked 2026-11-25: D_0.001_nowcast.nc has
+# waveTime = 6), so anything older than that has to be kept here or it is gone.
+# Hourly, because that is the nowcast's own cadence; a run CDIP refused leaves
+# its six hours missing, and the page shows them as missing rather than
+# interpolating across them.
+PAST_H = 48.0
 
 # The statewide grid plus every county grid CDIP publishes. Together the county
 # grids tile the coast continuously from the Mexican border to Oregon, so the
@@ -190,7 +210,8 @@ def fetch(stem: str, decim: int):
                 # Nowcast wins on overlap: it is the analysis, not a projection.
                 if int(t) in frames and kind == "forecast":
                     continue
-                frames[int(t)] = {"hs": hs[k], "tp": tp[k], "dp": dp[k]}
+                frames[int(t)] = {"hs": hs[k], "tp": tp[k], "dp": dp[k],
+                                  "nowcast": kind == "nowcast"}
         finally:
             d.close()
 
@@ -276,12 +297,17 @@ def build(domain_id: str, out_dir: pathlib.Path) -> dict:
     chunks.append(quantize(np.log10(np.clip(dep, 1.0, 1e4))[wet],
                            DEPTH_LOG_MAX, DEPTH_LOG_MIN).tobytes())
 
+    clipped = 0
     for t in order:
         f = frames[t]
-        chunks.append(quantize(np.ma.filled(f["hs"], 0.0)[wet], HS_MAX).tobytes())
+        hs_wet = np.ma.filled(f["hs"], 0.0)[wet]
+        clipped += int((hs_wet > HS_MAX).sum())
+        chunks.append(quantize(hs_wet, HS_MAX).tobytes())
         chunks.append(quantize(np.ma.filled(f["tp"], 0.0)[wet], TP_MAX).tobytes())
         chunks.append(quantize(np.ma.filled(f["dp"], 0.0)[wet] % 360.0, DP_MAX).tobytes())
 
+    if clipped:
+        log(f"  WARNING: {clipped} Hs samples above HS_MAX = {HS_MAX} m were clipped")
     raw = b"".join(chunks)
     packed = gzip.compress(raw, compresslevel=9)
 
@@ -319,7 +345,106 @@ def build(domain_id: str, out_dir: pathlib.Path) -> dict:
     }
     (out_dir / f"{domain_id}.json").write_text(json.dumps(meta, indent=2) + "\n")
     log(f"  wrote {len(packed) / 1e6:.2f} MB gz (from {len(raw) / 1e6:.2f} MB raw)")
+    nowcast = [t for t in order if frames[t].get("nowcast")]
+    if nowcast:
+        try:
+            update_past(domain_id, out_dir, frames, nowcast, order[0], wet.shape)
+        except Exception as exc:
+            # The archive is an extra; losing it must not cost the live field
+            # its refresh. Say so loudly, since the page will then simply show
+            # less history than it should.
+            log(f"  past archive NOT updated ({exc.__class__.__name__}: {exc})")
     return meta
+
+
+def update_past(domain_id: str, out_dir: pathlib.Path, frames: dict, nowcast: list,
+                live_t0: int, shape: tuple) -> None:
+    """Fold this run's nowcast hours into the rolling archive of the last PAST_H.
+
+    The archive keeps its own mask: every cell that has had a nowcast value in
+    any archived hour. It cannot borrow the live payload's mask, because that
+    one is an AND over the forecast frames too and moves by a few dozen cells
+    from run to run (135,907, 135,923 and 135,927 wet cells in three San Diego
+    builds), which would discard the archive at almost every run. A cell that
+    is dry in one hour is stored with tp = 0, which the page reads as no value.
+
+    Frames already on disk are scattered onto the grown mask and kept; this
+    run's frames win on overlap. Frames from before live_t0 - PAST_H are
+    dropped. A change of grid shape or quantization starts the archive again,
+    since nothing stored over the old one can be placed on the new one. The
+    current nowcast hours are kept even though the live payload carries them
+    too: they become the past at the next run, and by then they exist nowhere
+    upstream.
+    """
+    pdir = out_dir / "past"
+    jpath, bpath = pdir / f"{domain_id}.json", pdir / f"{domain_id}.bin.gz"
+    ny, nx = shape
+    ncell = ny * nx
+    ranges = {"hs": HS_MAX, "tp": TP_MAX, "dp": DP_MAX}
+
+    def has_value(f):
+        return ~(np.ma.getmaskarray(f["hs"]) | np.ma.getmaskarray(f["tp"])
+                 | np.ma.getmaskarray(f["dp"]))
+
+    cur = np.zeros(shape, bool)
+    for t in nowcast:
+        cur |= has_value(frames[t])
+
+    old_mask, old = None, {}
+    if jpath.exists() and bpath.exists():
+        meta = json.loads(jpath.read_text())
+        raw = gzip.decompress(bpath.read_bytes())
+        if meta.get("nx") == nx and meta.get("ny") == ny and meta.get("ranges") == ranges:
+            old_mask = np.frombuffer(raw, np.uint8, ncell).reshape(shape).astype(bool)
+            n_old = int(old_mask.sum())
+            body = np.frombuffer(raw, np.uint8, offset=ncell)
+            if body.size != 3 * n_old * len(meta["times"]):
+                raise RuntimeError(f"archive is {body.size} B of frames, expected "
+                                   f"{3 * n_old * len(meta['times'])} B")
+            body = body.reshape(len(meta["times"]), 3, n_old)
+            old = {int(t): body[k] for k, t in enumerate(meta["times"])}
+        else:
+            log(f"  past archive for {domain_id} has another grid shape or scale; "
+                f"starting it again")
+
+    mask = cur if old_mask is None else (cur | old_mask)
+    npast = int(mask.sum())
+    keep: dict[int, np.ndarray] = {}
+
+    if old:
+        # Old cells, in row-major order, land where they sit within the union.
+        at = old_mask[mask]
+        for t, fr in old.items():
+            a = np.zeros((3, npast), np.uint8)
+            a[:, at] = fr
+            keep[t] = a
+
+    for t in nowcast:
+        f = frames[t]
+        ok = has_value(f)[mask]
+        a = np.zeros((3, npast), np.uint8)
+        a[0] = quantize(np.ma.filled(f["hs"], 0.0)[mask], HS_MAX)
+        # Clamp a real value off 0 so that 0 is free to mean "no value".
+        a[1] = np.maximum(quantize(np.ma.filled(f["tp"], 0.0)[mask], TP_MAX), 1)
+        a[2] = quantize(np.ma.filled(f["dp"], 0.0)[mask] % 360.0, DP_MAX)
+        a[:, ~ok] = 0
+        keep[int(t)] = a
+
+    cutoff = live_t0 - int(PAST_H * 3600)
+    times = sorted(t for t in keep if t >= cutoff)
+    raw = mask.astype(np.uint8).tobytes() + b"".join(keep[t].tobytes() for t in times)
+
+    pdir.mkdir(parents=True, exist_ok=True)
+    bpath.write_bytes(gzip.compress(raw, compresslevel=9))
+    jpath.write_text(json.dumps({
+        "id": domain_id, "nx": nx, "ny": ny, "npast": npast, "ranges": ranges,
+        "pastHours": PAST_H,
+        "generated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "times": times,
+    }, indent=1) + "\n")
+    behind = sum(1 for t in times if t < live_t0)
+    log(f"  past archive: {behind} h behind the live window "
+        f"({len(times)} frames over {npast} cells, {bpath.stat().st_size / 1e6:.2f} MB gz)")
 
 
 def payload_age_h(domains, out_dir: pathlib.Path) -> float | None:

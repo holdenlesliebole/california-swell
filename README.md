@@ -6,7 +6,7 @@ ES2020 and canvas.
 
 | page | what it is |
 |---|---|
-| `index.html` | **Live 2-D field.** Gridded nowcast + forecast over all sixteen grids — statewide at ~2 km, zooming to any county at ~100–200 m. Optional coastal sea/swell fringe. |
+| `index.html` | **Live 2-D field.** Gridded nowcast + forecast over all sixteen grids, statewide at ~2 km, zooming to any county at ~100–200 m. Optional coastal sea/swell fringe. Up to 48 h of archived nowcast behind the live window, and a hindcast mode that shows any of the 20 events at every alongshore site in the same style. |
 | `history.html` | **The 2000–present hindcast** as a two-layer coastal fringe: 11,594 alongshore MOP sites, swell and sea drawn separately. 27 years daily plus 20 events hourly. |
 
 Data is CDIP's, which is public; the code and the derived payloads are what this
@@ -121,8 +121,42 @@ rather than waiting ~20 minutes on THREDDS.
 **The gridded products are nowcast + forecast only — there is no gridded
 hindcast.** Confirmed against the catalog: `MOP_grids` contains zero files
 matching `hindcast`, only `nowcast`, `forecast`, `seaswellnc` and `seaswellfc`.
-The window is therefore rolling — about six hours back to four days ahead —
-and cannot be extended backwards.
+Upstream, the window is therefore rolling: six hourly nowcast steps
+(`D_0.001_nowcast.nc` has `waveTime = 6`, checked 2026-11-25), then the
+forecast to about four days ahead. Nothing older is kept on the server.
+
+**So the site keeps its own 48-hour archive.** Each scheduled run folds its six
+nowcast hours into `data/past/<id>.bin.gz` (`update_past` in `build_data.py`)
+and drops what is older than 48 h behind the live window. The archive lives in
+the Actions cache with the live payloads, never in git, and the page fetches it
+only when a point is pinned or the past button is pressed. Three things about it
+are not obvious:
+
+- **It keeps its own mask.** The live payload's wet mask is an AND over every
+  frame, forecast included, and it moves by a few dozen cells between runs
+  (135,907, 135,923 and 135,927 wet cells in three San Diego builds). Keyed to
+  that mask the archive would reset at nearly every run. Instead it stores the
+  union of cells that have had a nowcast value, grows it as needed, and marks a
+  cell with no value in a given hour by `tp = 0`. Only a change of grid shape or
+  quantization restarts it.
+- **A refused run is a gap, not an interpolation.** Its six hours are simply
+  absent. The page draws nothing across a step longer than an hour inside the
+  archive, the readout says so, and the Hs trace breaks there. The forecast's
+  own 6-hourly steps are still interpolated as before.
+- **It starts empty.** It fills six hours per successful run, so a full 48 h
+  needs eight consecutive good runs after the first deploy, and any lost cache
+  starts it again.
+
+Sizes, measured on San Diego: 0.41 MB for six frames, so about 3.7 MB for the
+full 54 frames (48 h behind plus the current six), roughly 30 MB across all
+sixteen grids. The coastal sea/swell split needs no archive: the alongshore
+forecast file already starts about 78 h back, so `build_hindcast.py live` now
+reads 48 h behind instead of 6.
+
+`build/test_denial.py` pins the archive (hours kept in place, trimmed to the
+window, gaps left as gaps, a moving mask, a grid change) and
+`build/test_page.mjs` pins how the page re-indexes it onto the live mask. Each
+check was seen to fail against a deliberately broken copy of the code.
 
 The historical record exists only as the **1-D alongshore MOP stations**:
 **11,594 sites covering all 15 California coastal counties** at ~115 m spacing.
@@ -142,6 +176,53 @@ years, with no gap** — the handoff is seamless at 2025-04-01, which is the
 switchover hardcoded in `read_MOPline2.m` (a private MATLAB reader for these files). Use that routine's routing
 logic as the reference implementation; a build script should reproduce it rather
 than reinvent it.
+
+### Every-site hindcast views (`build_hindcast.py event-full`, `index.html`)
+
+The live page's source menu also opens any of the 20 events, and any year, in
+the live style: the same Height/Period/Direction coloring and palettes, county
+zoom, pinned readout with an Hs trace, and the sea/swell split. What it cannot
+do is fill the water. There is no gridded hindcast, so each alongshore site
+emits its own ray along its peak direction, and the space between the coast
+and the model edge stays dark. Colors use the station file's own `waveHs`,
+`waveTp` and `waveDp`, the quantities the live grids carry, so the two modes
+are colored by the same things.
+
+```bash
+python build/build_hindcast.py event-full                    # all events, every site
+python build/build_hindcast.py event-full --slug 2015-12-11 --regions D   # one county, to check
+python build/build_hindcast.py years-full --years 2000-2026  # daily, statewide, every 8th site
+python build/build_hindcast.py full-index                    # rebuild the menu from what is on disk
+```
+
+One event is one gather over all 11,594 sites (a 7-day hourly window), cut
+into a statewide file at every fourth site and one file per county at every
+site. Measured on San Diego for 2015-12-11: 1,210 sites in 206 s at 8 workers,
+0.62 MB gz. Scaled to the whole coast that is roughly 35 min and 7 MB per
+event, or about 12 h and 150 MB for all 20. Restartable: a county already on
+disk is skipped.
+
+Checked on that San Diego build: payload Hs/Tp/Dp at D0586 match a direct
+read of the station file to within one quantization step at three hours;
+swell and sea Hs agree with the July statewide event file (built by the older
+`pack()`) to 0.041 m across 303 shared sites, inside two half-steps (0.044 m);
+and swell plus sea energy over total energy has median 0.993 (1st and 99th
+percentiles 0.95 and 1.03), consistent with the unassigned 0.0813–0.09 Hz gap.
+
+**Storage.** These files are deliberately not in git (`data/history/full/` is
+ignored). They are published once as a release asset and unpacked by the
+workflow at deploy time:
+
+```bash
+tar -czf hindcast-full.tar.gz -C data/history full
+gh release create hindcast-full hindcast-full.tar.gz \
+    --title "Every-site hindcast views" --notes "Unpacked into data/history/full at deploy."
+# later rebuilds replace the asset in place:
+gh release upload hindcast-full hindcast-full.tar.gz --clobber
+```
+
+Without the release the page deploys with live data only and the source menu
+offers nothing else; the workflow summary says which happened.
 
 ### Hindcast product — `build/build_hindcast.py`, `history.html`
 

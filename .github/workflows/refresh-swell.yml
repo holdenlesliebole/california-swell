@@ -53,9 +53,14 @@ jobs:
           # domain the builder keeps the copy already on disk, and a cached
           # payload at most six hours old is a far better fallback than the
           # frozen seed in git.
+          #
+          # data/past is the rolling archive of gridded nowcast hours. CDIP
+          # keeps six; this cache is the only place the other 42 exist, so a
+          # run that does not restore it starts the archive from nothing.
           path: |
             data/*.json
             data/*.bin.gz
+            data/past
           key: swell-data-${{ github.run_id }}
           restore-keys: swell-data-
 
@@ -74,6 +79,11 @@ jobs:
         # the fallback below is real: without it a refusal fails the job, and
         # the failure looks the same either way from the outside.
         run: python build/test_denial.py
+
+      - name: Check the page's decoders
+        # The archive and the hindcast files are re-indexed in the browser; an
+        # off-by-one there still draws a believable coastline. No network.
+        run: node build/test_page.mjs
 
       - name: Rebuild payloads from THREDDS
         id: rebuild
@@ -123,6 +133,7 @@ jobs:
           path: |
             data/*.json
             data/*.bin.gz
+            data/past
           key: swell-data-${{ github.run_id }}
 
       - name: Report any domain left at its previous build
@@ -151,6 +162,23 @@ jobs:
           else:
               print("All domains rebuilt from THREDDS.")
           PY
+
+      - name: Unpack the every-site hindcast views
+        # Built locally (build_hindcast.py event-full, years-full) and published
+        # once as a release asset, because ~150 MB does not belong in git
+        # history. Without it the page still works and offers live data only,
+        # so a missing release is reported, not fatal.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release download hindcast-full --pattern 'hindcast-full.tar.gz' \
+               --dir "$RUNNER_TEMP" --repo "$GITHUB_REPOSITORY"; then
+            mkdir -p data/history
+            tar -xzf "$RUNNER_TEMP/hindcast-full.tar.gz" -C data/history
+            echo "Hindcast views: $(du -sh data/history/full | cut -f1) unpacked." >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "**No hindcast-full release found;** the page deploys with live data only." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Assemble the site
         run: |
