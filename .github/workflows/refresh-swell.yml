@@ -17,6 +17,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      test_deploy_retry:
+        description: 'Point the first deploy at a missing artifact, to watch the retry take over'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -36,7 +41,7 @@ jobs:
     timeout-minutes: 70
     environment:
       name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+      url: ${{ steps.deploy.outputs.page_url || steps.deploy_retry.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -204,4 +209,18 @@ jobs:
           path: _site
 
       - id: deploy
+        # GitHub's Pages API intermittently answers "Fetching artifact metadata
+        # failed" (Nov 24 twice, Dec 1 once), which threw away a good build.
+        # One retry after a pause; a second failure fails the run.
+        continue-on-error: true
+        uses: actions/deploy-pages@v4
+        with:
+          artifact_name: ${{ inputs.test_deploy_retry && 'no-such-artifact' || 'github-pages' }}
+
+      - name: Pause before retrying the deploy
+        if: steps.deploy.outcome == 'failure'
+        run: sleep 90
+
+      - id: deploy_retry
+        if: steps.deploy.outcome == 'failure'
         uses: actions/deploy-pages@v4
