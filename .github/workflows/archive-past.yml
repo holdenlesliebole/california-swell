@@ -64,7 +64,9 @@ jobs:
       - name: Add the hours the archive lacks
         id: add
         run: |
-          python build/build_data.py --past-only | tee "$RUNNER_TEMP/past.log"
+          # The builder logs to stderr; without 2>&1 the grep below sees
+          # nothing and the archive is never cached (the first run, 2026-12-01).
+          python build/build_data.py --past-only 2>&1 | tee "$RUNNER_TEMP/past.log"
           if grep -q "new nowcast hour" "$RUNNER_TEMP/past.log"; then
             echo "grew=1" >> "$GITHUB_OUTPUT"
           fi
