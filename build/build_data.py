@@ -61,11 +61,12 @@ THREDDS = "https://thredds.cdip.ucsd.edu/thredds/dodsC/cdip/model/MOP_grids"
 
 # Quantization ranges. Hs and Tp are clipped, so these need headroom over any
 # plausible California sea state. Hs was 8 m until 2026-11-30, but the MOP
-# hindcast reaches 13.99 m at Humboldt sites on 2015-12-11, so a big northern
-# swell would have drawn as a flat 8 m. 16 m clears the 26-year hindcast peak
-# at the cost of coarser steps; build() logs any cells still clipped. 25.5 s
-# covers the longest forerunners.
-HS_MAX = 16.0    # m,  -> 6.3 cm per level
+# hindcast reaches 17.00 m at SN036 (San Mateo) at 14:00 UTC on 2023-01-05,
+# read directly from CDIP on 2026-12-01, so a big northern swell would have
+# drawn as a flat 8 m. 20 m clears that 26-year peak at the cost of coarser
+# steps; build() logs any samples still clipped. 25.5 s covers the longest
+# forerunners.
+HS_MAX = 20.0    # m,  -> 7.8 cm per level
 TP_MAX = 25.5    # s,  -> 0.1 s per level
 DP_MAX = 360.0   # deg, -> 1.41 deg per level
 DEPTH_LOG_MIN, DEPTH_LOG_MAX = 0.0, 3.7  # log10 m, 1 m to ~5000 m
