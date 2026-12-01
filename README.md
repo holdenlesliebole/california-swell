@@ -214,7 +214,8 @@ ignored). They are published once as a release asset and unpacked by the
 workflow at deploy time:
 
 ```bash
-tar -czf hindcast-full.tar.gz -C data/history full
+# --no-xattrs: macOS tar otherwise packs Finder attributes that GNU tar warns about
+tar --no-xattrs -czf hindcast-full.tar.gz -C data/history full
 gh release create hindcast-full hindcast-full.tar.gz \
     --title "Every-site hindcast views" --notes "Unpacked into data/history/full at deploy."
 # later rebuilds replace the asset in place:
