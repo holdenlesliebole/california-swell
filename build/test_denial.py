@@ -355,7 +355,7 @@ def test_past_keeps_every_nowcast_hour_in_place(out):
     meta, hs, _ = read_past(out)
     want = [BASE + k * HOUR for k in range(12)]
     assert meta["times"] == want, f"times {[(t - BASE) // HOUR for t in meta['times']]}"
-    # Hand-derived: hour k carries Hs = 0.1 k m, quantized against HS_MAX = 8 m.
+    # Hand-derived: hour k carries Hs = 0.1 k m, quantized against HS_MAX.
     bad = [(t - BASE) // HOUR for t in want
            if hs[t] != round(hs_at(t) / B.HS_MAX * 255)]
     assert not bad, f"hours holding the wrong frame: {bad}"
@@ -421,6 +421,129 @@ def test_a_new_grid_shape_restarts_the_past(out):
     return f"restarted at hour {hours[0]} on the {meta['ny']}x{meta['nx']} grid"
 
 
+# ------------------------------------------------------------ archive-only
+#
+# GitHub fires the six-hourly schedule about twice a day, and an hour that rolls
+# out of CDIP's six-hour nowcast between runs is gone. The hourly --past-only
+# pass exists to catch those hours while asking CDIP as little as possible.
+
+
+class FakeNowcast:
+    """A nowcast file holding six hours from run_t0, recording what was read.
+
+    `reads` collects the first time index of every Hs/Tp/Dp slice, so a test
+    can tell whether hours the archive already had were requested again.
+    """
+    opened: list = []
+
+    def __init__(self, run_t0, reads, n=10):
+        self.t = B.np.array([run_t0 + k * HOUR for k in range(6)])
+        self.reads = reads
+        self.n = n
+
+    def __getitem__(self, name):
+        if name == "waveTime":
+            return self.t
+        vals = {"waveHs": [hs_at(int(t)) for t in self.t],
+                "waveTp": [12.0] * 6, "waveDp": [270.0] * 6}[name]
+        arr = B.np.ma.masked_array(
+            B.np.stack([B.np.full((10, self.n), v) for v in vals]))
+        reads = self.reads
+
+        class Var:
+            def __getitem__(self, key):
+                reads.append(key[0].start or 0)
+                return arr[key]
+        return Var()
+
+    def close(self):
+        pass
+
+
+def serve_nowcast(run_t0, reads, opened):
+    def open_(url):
+        opened.append(url)
+        return FakeNowcast(run_t0, reads)
+    return open_
+
+
+def test_past_only_fills_the_hours_between_runs(out):
+    """The gap test's missing run, recovered by two hourly passes in between.
+
+    Full runs at hours 0 and 12 alone leave hours 6-11 missing (see
+    test_a_missed_run_stays_a_gap). Passes at +10 h and +15 h, seeing nowcasts
+    of hours 4-9 and 9-14, must fill them, request only hours the archive
+    lacked, and file each under its own time.
+    """
+    B.time.sleep = lambda _s: None
+    run_cycles(out, [BASE])
+    reads, opened = [], []
+    B.nc.Dataset = serve_nowcast(BASE + 4 * HOUR, reads, opened)
+    B.past_only(["sd"], out, 0, now=BASE + 10 * HOUR)
+    first = list(reads)
+    B.nc.Dataset = serve_nowcast(BASE + 9 * HOUR, reads, opened)
+    B.past_only(["sd"], out, 0, now=BASE + 15 * HOUR)
+    second = reads[len(first):]
+    run_cycles(out, [BASE + 12 * HOUR])
+    meta, hs, _ = read_past(out)
+    hours = [(t - BASE) // HOUR for t in meta["times"]]
+    assert hours == list(range(18)), f"kept hours {hours}, want 0-17"
+    # Hand-derived: nowcast 4-9 against an archive ending at 5 starts at index 2
+    # (hour 6); nowcast 9-14 against one ending at 9 starts at index 1 (hour 10).
+    assert set(first) == {2} and set(second) == {1}, \
+        f"slices started at {first} then {second}, want 2 then 1"
+    bad = [(t - BASE) // HOUR for t in meta["times"]
+           if hs[t] != round(hs_at(t) / B.HS_MAX * 255)]
+    assert not bad, f"hours holding the wrong frame: {bad}"
+    return "18/18 hours, 0 re-requested, each holding its own frame"
+
+
+def test_past_only_asks_nothing_when_current(out):
+    """An archive newer than PAST_FETCH_AGE_H means no request at all."""
+    B.time.sleep = lambda _s: None
+    run_cycles(out, [BASE])                          # archive ends at hour 5
+    opened = []
+    B.nc.Dataset = serve_nowcast(BASE, [], opened)
+    now = BASE + 5 * HOUR + int(B.PAST_FETCH_AGE_H * HOUR) - 60
+    B.past_only(["sd"], out, 0, now=now)
+    assert not opened, f"opened {len(opened)} file(s) for a current archive"
+    B.past_only(["sd"], out, 0, now=now + 120)
+    assert len(opened) == 1, f"opened {len(opened)} once past the threshold, want 1"
+    return "0 requests at 1 min inside the threshold, 1 at 1 min past it"
+
+
+def test_past_only_backs_off_when_nothing_new(out):
+    """A nowcast that has not moved is not asked again for PAST_RECHECK_H."""
+    B.time.sleep = lambda _s: None
+    run_cycles(out, [BASE])
+    opened = []
+    B.nc.Dataset = serve_nowcast(BASE, [], opened)   # still hours 0-5
+    t = BASE + 10 * HOUR
+    counts = []
+    for dt_h in (0, 1, 2.5):
+        B.past_only(["sd"], out, 0, now=t + dt_h * HOUR)
+        counts.append(len(opened))
+    assert counts == [1, 1, 2], f"cumulative opens {counts}, want [1, 1, 2]"
+    return "asked at 0 h, not at 1 h, again at 2.5 h"
+
+
+def test_past_only_stops_asking_a_blocked_runner(out):
+    """Refusals in a row end the pass, as they end a full sweep."""
+    B.time.sleep = lambda _s: None
+    opened = []
+
+    def deny(url):
+        opened.append(url)
+        raise DENIAL
+    B.nc.Dataset = deny
+    doms = ["sd", "oc", "la", "ve"]
+    B.past_only(doms, out, 0, now=BASE)
+    asked = sorted({u.split("/")[-1] for u in opened})
+    assert len(asked) == B.DENIAL_GIVE_UP_AFTER, \
+        f"asked about {asked}, want {B.DENIAL_GIVE_UP_AFTER} domains"
+    return f"{len(asked)}/{len(doms)} domains asked before stopping"
+
+
 TESTS = [
     test_denial_backoff_is_long_and_bounded,
     test_plain_error_keeps_the_fast_retry,
@@ -437,6 +560,10 @@ TESTS = [
     test_a_missed_run_stays_a_gap,
     test_a_moving_mask_keeps_the_past,
     test_a_new_grid_shape_restarts_the_past,
+    test_past_only_fills_the_hours_between_runs,
+    test_past_only_asks_nothing_when_current,
+    test_past_only_backs_off_when_nothing_new,
+    test_past_only_stops_asking_a_blocked_runner,
 ]
 
 

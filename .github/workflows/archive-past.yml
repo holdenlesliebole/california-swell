@@ -1,0 +1,79 @@
+name: Keep the past nowcast hours
+
+# CDIP's gridded nowcast holds only the last six hours, and the six-hourly
+# refresh-swell.yml schedule actually fires about twice a day (runs 12 to 18 h
+# apart, 2026-11-25 to 2026-12-01). Every hour that rolls out between two runs
+# is gone, so the page's 48 h archive would be about half gaps.
+#
+# This job asks every hour, but cheaply. build_data.py --past-only decides from
+# the archive alone whether a domain needs asking at all (only when its newest
+# hour is more than four hours old), then requests only the hours the archive
+# lacks. When the full refresh does run on time, this job finds nothing to do
+# and makes no request. It never deploys: the next refresh or code push ships
+# the archive it leaves in the cache.
+on:
+  schedule:
+    - cron: '47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archive-past
+  cancel-in-progress: false
+
+jobs:
+  archive:
+    runs-on: ubuntu-latest
+    # Two refused domains cost about eight minutes of backoff before the pass
+    # stops asking; a normal pass takes a minute or two.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore the past archive
+        id: past
+        uses: actions/cache/restore@v4
+        with:
+          path: data/past
+          key: swell-past-${{ github.run_id }}
+          restore-keys: swell-past-
+
+      - name: Restore the live payloads
+        # Read only, for each domain's live window start: the archive is
+        # trimmed against the payload the page will pair it with.
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            data/*.json
+            data/*.bin.gz
+          key: swell-data-${{ github.run_id }}
+          restore-keys: swell-data-
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: python -m pip install --quiet netCDF4 numpy scipy
+
+      - name: Check the archive handling still holds
+        run: python build/test_denial.py
+
+      - name: Add the hours the archive lacks
+        id: add
+        run: |
+          python build/build_data.py --past-only | tee "$RUNNER_TEMP/past.log"
+          if grep -q "new nowcast hour" "$RUNNER_TEMP/past.log"; then
+            echo "grew=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache the past archive
+        # Only when something was added; an unchanged archive needs no new
+        # cache entry, and skipping it keeps the cache from churning hourly.
+        if: steps.add.outputs.grew == '1'
+        uses: actions/cache/save@v4
+        with:
+          path: data/past
+          key: swell-past-${{ github.run_id }}

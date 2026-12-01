@@ -128,9 +128,8 @@ forecast to about four days ahead. Nothing older is kept on the server.
 **So the site keeps its own 48-hour archive.** Each scheduled run folds its six
 nowcast hours into `data/past/<id>.bin.gz` (`update_past` in `build_data.py`)
 and drops what is older than 48 h behind the live window. The archive lives in
-the Actions cache with the live payloads, never in git, and the page fetches it
-only when a point is pinned or the past button is pressed. Three things about it
-are not obvious:
+its own Actions cache, never in git, and the page fetches it only when a point
+is pinned or the past button is pressed. Four things about it are not obvious:
 
 - **It keeps its own mask.** The live payload's wet mask is an AND over every
   frame, forecast included, and it moves by a few dozen cells between runs
@@ -146,6 +145,17 @@ are not obvious:
 - **It starts empty.** It fills six hours per successful run, so a full 48 h
   needs eight consecutive good runs after the first deploy, and any lost cache
   starts it again.
+- **The six-hourly schedule alone is not enough.** GitHub fired it about twice
+  a day from 2026-11-25 to 2026-12-01, with runs 12 to 18 h apart, and every
+  hour that rolls out of CDIP's window between runs is lost. So
+  `.github/workflows/archive-past.yml` runs `build_data.py --past-only` every
+  hour. It asks CDIP about a grid only when that grid's newest archived hour is
+  more than 4 h old, waits 2 h before asking again after finding nothing new,
+  and requests only the hours the archive lacks, so each hour is read once.
+  When the full refresh runs on time, the hourly job makes no request at all.
+  It never deploys; the next refresh ships what it collected. Grids do not all
+  share one nowcast clock: on 2026-12-01 the statewide, Ventura, Los Angeles,
+  Orange and San Diego grids ended at 18:00 UTC and the other eleven at 17:00.
 
 Sizes, measured on San Diego: 0.41 MB for six frames, so about 3.7 MB for the
 full 54 frames (48 h behind plus the current six), roughly 30 MB across all
@@ -154,7 +164,11 @@ forecast file already starts about 78 h back, so `build_hindcast.py live` now
 reads 48 h behind instead of 6.
 
 `build/test_denial.py` pins the archive (hours kept in place, trimmed to the
-window, gaps left as gaps, a moving mask, a grid change) and
+window, gaps left as gaps, a moving mask, a grid change) and the hourly pass
+(fills the hours between runs without re-reading any, asks nothing when
+current, backs off when nothing is new, stops when refused). On real data the
+hourly pass and a full build wrote identical bytes for all six shared San Diego
+hours over 135,981 cells. Separately,
 `build/test_page.mjs` pins how the page re-indexes it onto the live mask. Each
 check was seen to fail against a deliberately broken copy of the code.
 

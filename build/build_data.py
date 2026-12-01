@@ -114,6 +114,16 @@ STALE_BUDGET_H = 18.0
 # interpolating across them.
 PAST_H = 48.0
 
+# The archive-only pass (--past-only, run hourly) asks CDIP nothing for a domain
+# whose newest archived hour is younger than PAST_FETCH_AGE_H. With the newest
+# nowcast hour one to two hours behind the clock, that leaves two to three new
+# hours to collect, and three to four hours of slack before the oldest
+# unarchived hour rolls out of CDIP's six-hour window. A domain whose time axis
+# showed nothing new is not asked again for PAST_RECHECK_H. Only the hours the
+# archive lacks are requested, so each hour crosses the wire once.
+PAST_FETCH_AGE_H = 4.0
+PAST_RECHECK_H = 2.0
+
 # The statewide grid plus every county grid CDIP publishes. Together the county
 # grids tile the coast continuously from the Mexican border to Oregon, so the
 # page can zoom to 100-200 m anywhere rather than only off San Diego. They are
@@ -448,6 +458,80 @@ def update_past(domain_id: str, out_dir: pathlib.Path, frames: dict, nowcast: li
         f"({len(times)} frames over {npast} cells, {bpath.stat().st_size / 1e6:.2f} MB gz)")
 
 
+def past_only(domains, out_dir: pathlib.Path, pace: float, now: float | None = None) -> int:
+    """Fold any nowcast hours the archive lacks into it, without a full rebuild.
+
+    GitHub fires the six-hourly schedule about twice a day (2026-11-25 to
+    2026-12-01: runs 12 to 18 h apart), and every hour that rolls out of CDIP's
+    six-hour nowcast between two runs is lost for good. This pass runs hourly
+    and is cheap when there is nothing to do: it decides from the archive on
+    disk alone whether a domain needs asking, then reads that domain's time
+    axis and only the hours newer than its archive.
+
+    Trimming is against the live payload on disk (data/<id>.json), the one the
+    page will pair the archive with, not against the newest nowcast hour.
+    Returns the number of domains whose archive grew.
+    """
+    now = time.time() if now is None else now
+    grown = asked = denied_in_a_row = 0
+    for k in domains:
+        cfg = DOMAINS[k]
+        jpath = out_dir / "past" / f"{k}.json"
+        meta = json.loads(jpath.read_text()) if jpath.exists() else {}
+        if meta.get("ranges") != {"hs": HS_MAX, "tp": TP_MAX, "dp": DP_MAX}:
+            meta = {}                       # update_past will start it again
+        times = meta.get("times") or []
+        newest = max(times) if times else 0
+        if newest >= now - PAST_FETCH_AGE_H * 3600:
+            log(f"{k}: archive current to {time.strftime('%H:%M', time.gmtime(newest))} UTC, not asking")
+            continue
+        if now - meta.get("idleCheckAt", 0) < PAST_RECHECK_H * 3600:
+            log(f"{k}: nothing new at the last check, not asking again yet")
+            continue
+        if denied_in_a_row >= DENIAL_GIVE_UP_AFTER:
+            log(f"{k}: skipped, CDIP is refusing this runner")
+            continue
+        if pace > 0 and asked:
+            time.sleep(pace)
+        asked += 1
+        try:
+            d = open_with_retry(f"{THREDDS}/{cfg['stem']}_nowcast.nc")
+        except Exception as err:
+            denied_in_a_row = denied_in_a_row + 1 if is_denial(err) else 0
+            log(f"{k}: could not open the nowcast ({err.__class__.__name__}: {err})")
+            continue
+        denied_in_a_row = 0
+        try:
+            nt = np.asarray(d["waveTime"][:]).astype(np.int64)
+            new = [i for i, t in enumerate(nt) if t > newest]
+            if not new:
+                if meta:
+                    meta["idleCheckAt"] = int(now)
+                    jpath.write_text(json.dumps(meta, indent=1) + "\n")
+                log(f"{k}: nowcast has nothing newer than the archive")
+                continue
+            i0, dec = new[0], cfg["decim"]
+            if new != list(range(i0, len(nt))):
+                raise RuntimeError(f"{k}: nowcast time axis is not increasing")
+            if newest and nt[i0] - newest > 3600:
+                log(f"{k}: {(nt[i0] - newest) // 3600 - 1} h already rolled out of "
+                    f"the nowcast; the archive keeps them as a gap")
+            hs = d["waveHs"][i0:, ::dec, ::dec]
+            tp = d["waveTp"][i0:, ::dec, ::dec]
+            dp = d["waveDp"][i0:, ::dec, ::dec]
+        finally:
+            d.close()
+        frames = {int(nt[i0 + j]): {"hs": hs[j], "tp": tp[j], "dp": dp[j]}
+                  for j in range(len(new))}
+        live = out_dir / f"{k}.json"
+        live_t0 = (json.loads(live.read_text())["times"][0] if live.exists()
+                   else int(nt[0]))
+        log(f"{k}: {len(new)} new nowcast hour(s)")
+        update_past(k, out_dir, frames, sorted(frames), live_t0, hs.shape[1:])
+        grown += 1
+    return grown
+
+
 def payload_age_h(domains, out_dir: pathlib.Path) -> float | None:
     """Hours since the oldest payload on disk was built, None if unknowable.
 
@@ -540,7 +624,16 @@ def main() -> int:
                     help=f"seconds to wait before one more pass when CDIP refuses "
                          f"every domain (default {REFUSAL_RETRY_WAIT:.0f}); 0 to "
                          f"give up after the first pass")
+    ap.add_argument("--past-only", action="store_true",
+                    help="only add nowcast hours the past archive lacks; no "
+                         "payload rebuild, and no request for a domain whose "
+                         "archive is recent (see past_only)")
     args = ap.parse_args()
+
+    if args.past_only:
+        n = past_only(args.domains, args.out, min(args.pace, 5.0))
+        log(f"done: {n} archive(s) grew")
+        return 0
 
     built, stale, refused = sweep(args.domains, args.out, args.strict, args.pace)
     if refused and args.refusal_retry_wait > 0:
