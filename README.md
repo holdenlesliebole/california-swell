@@ -156,6 +156,21 @@ is pinned or the past button is pressed. Four things about it are not obvious:
   It never deploys; the next refresh ships what it collected. Grids do not all
   share one nowcast clock: on 2026-12-01 the statewide, Ventura, Los Angeles,
   Orange and San Diego grids ended at 18:00 UTC and the other eleven at 17:00.
+- **The hourly schedule is unreliable too.** In its first 20 h the hourly job
+  fired once on schedule (15:47 UTC on 2026-12-02). So a launchd agent on the
+  maintainer's laptop, `ops/trigger_runs.sh`, starts the workflows with
+  `gh workflow run` at :17 each hour: the full refresh at 00, 06, 12 and 18 UTC
+  and the archive job otherwise. It skips a workflow whose last non-push run
+  started within 4 h (refresh) or 40 min (archive), so it never doubles a CDIP
+  sweep. GitHub's own schedules stay as a backup. While the laptop sleeps
+  nothing is started, and launchd fires once on wake; a sleep longer than 6 h
+  leaves a gap. Install: copy the script to
+  `~/Library/Application Support/california-swell/` (launchd cannot read
+  `~/Documents`), copy `ops/com.california-swell.trigger.plist` to
+  `~/Library/LaunchAgents/`, then
+  `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.california-swell.trigger.plist`.
+  It logs one line per run to `~/Library/Logs/california-swell-trigger.log`,
+  trimmed to 500 lines.
 
 Sizes, measured on San Diego: 0.41 MB for six frames, so about 3.7 MB for the
 full 54 frames (48 h behind plus the current six), roughly 30 MB across all
